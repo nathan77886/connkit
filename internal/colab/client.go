@@ -22,7 +22,7 @@ import (
 
 const tunnel = "https://colab.research.google.com/tun/m/"
 
-var runtimeHost = regexp.MustCompile(`^([a-z0-9][a-z0-9-]*\.)+googleusercontent\.com$`)
+var runtimeHost = regexp.MustCompile(`^([a-z0-9][a-z0-9-]*\.)+(googleusercontent\.com|colab\.dev)$`)
 var identifier = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,255}$`)
 
 func (s Service) dialTLS(ctx context.Context, c store.Connection, addr string) (net.Conn, error) {

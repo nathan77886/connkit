@@ -355,3 +355,23 @@ func TestReleaseRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeProxyHostWhitelist(t *testing.T) {
+	cases := []struct {
+		url  string
+		want bool
+	}{
+		{"https://8080-gpu-t4-s-use1c0-2jqpuiszdoo3t-c.us-east1.prod.r.colab.dev", true},
+		{"https://vm.prod.colab.googleusercontent.com", true},
+		{"https://colab.dev", false},
+		{"https://evilcolab.dev", false},
+		{"https://127.0.0.1", false},
+		{"http://vm.prod.r.colab.dev", false},
+	}
+	for _, tc := range cases {
+		_, err := (proxy{URL: tc.url, Token: "tok"}).endpoint("kernels", nil)
+		if got := err == nil; got != tc.want {
+			t.Errorf("endpoint(%q) ok=%v, want %v (err=%v)", tc.url, got, tc.want, err)
+		}
+	}
+}

@@ -124,7 +124,7 @@ gcloud auth application-default login --scopes=openid,https://www.googleapis.com
 
 Neither flow needs Drive access. `GET /status` returns the authorization and refresh flags, optional `expiry` and `account_email`, and non-secret settings. `DELETE /credentials` clears local credentials and pending authorization. Revoke the application in the Google account to withdraw the upstream grant. Credentials and pending flows are encrypted in the shared store. Refresh is serialized across processes and rotated tokens are saved. Never paste ADC or verification codes into MCP.
 
-The Admin browser needs access to Google sign-in. Allow outbound TLS on port 443 through the selected route for `oauth2.googleapis.com`, `colab.research.google.com` and assigned runtime hosts under `*.googleusercontent.com`, including WebSocket upgrades. ConnKit refuses redirects and proxy failures without direct fallback. Only Google control requests receive the OAuth bearer token. Runtime proxy credentials stay server-side. `connection_test` reads `/tun/m/ccu-info`, so a passing test confirms usage access. Verify accelerator availability and execution separately.
+The Admin browser needs access to Google sign-in. Allow outbound TLS on port 443 through the selected route for `oauth2.googleapis.com`, `colab.research.google.com` and assigned runtime hosts under `*.googleusercontent.com` and `*.colab.dev`, including WebSocket upgrades. ConnKit refuses redirects and proxy failures without direct fallback. Only Google control requests receive the OAuth bearer token. Runtime proxy credentials stay server-side. `connection_test` reads `/tun/m/ccu-info`, so a passing test confirms usage access. Verify accelerator availability and execution separately.
 
 ### Colab tools
 
