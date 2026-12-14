@@ -120,3 +120,71 @@ func TestToolRegistrationAuditAndLiveCIDRPolicy(t *testing.T) {
 		t.Fatal("invalid CIDR accepted")
 	}
 }
+
+func TestColabInputSchemaAndGrants(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "config.db"), base64.StdEncoding.EncodeToString(make([]byte, 32)), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	secret, err := s.Encrypt([]byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := store.Connection{Type: store.Colab, Enabled: true, Secret: secret}
+	if err = s.DB.Create(&c).Error; err != nil {
+		t.Fatal(err)
+	}
+	key := store.Key{Enabled: true, Digest: store.Digest("test"), ConnectionIDs: []uint{c.ID}}
+	if err = s.DB.Create(&key).Error; err != nil {
+		t.Fatal(err)
+	}
+	call := func(anonymous bool, method, params string) string {
+		t.Helper()
+		r := httptest.NewRequest("POST", "http://localhost/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":`+params+`}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		r.Header.Set("MCP-Protocol-Version", "2025-11-25")
+		if !anonymous {
+			r.Header.Set("Authorization", "Bearer test")
+		}
+		w := httptest.NewRecorder()
+		New(s, anonymous, nil, nil).ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("unexpected HTTP %d %s", w.Code, w.Body)
+		}
+		return w.Body.String()
+	}
+	for _, anonymous := range []bool{false, true} {
+		list := call(anonymous, "tools/list", "{}")
+		for _, name := range []string{"colab_run", "colab_exec", "colab_sessions", "colab_session_create", "colab_session_stop", "colab_file_list", "colab_file_read", "colab_file_write", "colab_usage"} {
+			if !strings.Contains(list, `"name":"`+name+`"`) {
+				t.Error("missing", name)
+			}
+		}
+	}
+	const job = `{"name":"colab_run","arguments":{"connection_id":1,"gpu":"T4","env":{"FOO":"bar"},"files":[{"path":"x","content":"input"}],"fetch_files":["y"],"code":"private-code","timeout_seconds":5}}`
+	if got := call(true, "tools/call", job); !strings.Contains(got, "access denied") {
+		t.Fatal(got)
+	}
+	if got := call(false, "tools/call", job); !strings.Contains(got, "missing Colab authorization") {
+		t.Fatal(got)
+	}
+	for _, args := range []string{`{"connection_id":1}`, `{"connection_id":1,"code":"print()","proxy_id":5}`, `{"connection_id":1,"code":"print()","files":[{"path":"x"}]}`} {
+		if got := call(false, "tools/call", `{"name":"colab_run","arguments":`+args+`}`); !strings.Contains(got, "validating") {
+			t.Fatal(got)
+		}
+	}
+	if got := call(false, "tools/call", `{"name":"connection_test","arguments":{"connection_id":1}}`); !strings.Contains(got, "missing Colab authorization") {
+		t.Fatal(got)
+	}
+	var calls []store.Call
+	if err = s.DB.Find(&calls).Error; err != nil || len(calls) != 6 {
+		t.Fatal("audit count", len(calls), err)
+	}
+	for _, r := range calls {
+		if r.ConnectionID != 1 || r.Status != "error" {
+			t.Error("audit", r)
+		}
+	}
+}

@@ -7,11 +7,12 @@ import { AdminShell } from '../widgets/admin-shell';
 import { request } from '../shared/api/request';
 import { StoragePage } from '../pages/storage';
 import { CallsPage, AccessPage } from '../pages/activity';
+import { ColabAuthorization, ColabSettings } from '../pages/colab';
 import { CloudflareAuthorization, CloudflareCallback } from '../pages/cloudflare';
 
-type Resource = { id: number; name: string; type?: string; enabled?: boolean; allow_anonymous?: boolean; proxy_id?: number; upstream_id?: number; prefix?: string; connection_ids?: number[]; expires_at?: string; settings?: string };
+type Resource = { group?: string; id: number; name: string; type?: string; enabled?: boolean; allow_anonymous?: boolean; proxy_id?: number; upstream_id?: number; prefix?: string; connection_ids?: number[]; expires_at?: string; settings?: string };
 type Kind = 'connections' | 'proxies' | 'keys';
-const connectionTypes = ['ssh', 'k8s', 'argo', 'rdp', 'mongodb', 'redis', 'mysql', 'postgres', 'sqlite', 'https', 'onepanel', 'cloudflare_mcp'];
+const connectionTypes = ['ssh', 'k8s', 'argo', 'rdp', 'mongodb', 'redis', 'mysql', 'postgres', 'sqlite', 'https', 'onepanel', 'cloudflare_mcp', 'colab'];
 
 type ArgoResponse = { status: number; body: string; truncated?: boolean };
 type ArgoApplication = { metadata?: { name?: string; namespace?: string }; status?: { sync?: { status?: string }; health?: { status?: string }; operationState?: { phase?: string }; }; spec?: { project?: string; destination?: { namespace?: string } } };
@@ -80,6 +81,7 @@ function ResourcePage({ kind }: { kind: Kind }) {
  const [saving, setSaving] = useState(false);
  const [editing, setEditing] = useState<Resource>();
  const [revealed, setRevealed] = useState('');
+ const [colabID, setColabID] = useState<number>();
  const [oauthID, setOAuthID] = useState<number>();
  const [connectionQuery, setConnectionQuery] = useState('');
  const [connectionType, setConnectionType] = useState('');
@@ -95,14 +97,29 @@ function ResourcePage({ kind }: { kind: Kind }) {
   finally { setLoading(false); }
  }
  useEffect(() => { void load(); }, [kind]); // Pages are keyed by resource kind.
- function open(row?: Resource) { setEditing(row); form.resetFields(); form.setFieldsValue(row ? { ...row, settings: '', expires_at: row.expires_at || '' } : { enabled: true, allow_anonymous: false, connection_ids: [], settings: '{}' }); setVisible(true); }
- async function save() {
+ async function open(row?: Resource) {
+  let colab;
+  if (row?.type === 'colab') {
+   try {
+    const { data } = await request.get(`/connections/${row.id}/colab/status`);
+    colab = data.data.settings;
+    colab.default_accelerator ||= 'NONE';
+   } catch (error) { Message.error(errorMessage(error)); return; }
+  }
+  setEditing(row);
+  form.resetFields();
+  form.setFieldsValue(row ? { ...row, colab, settings: '', expires_at: row.expires_at || '' } : { enabled: true, allow_anonymous: false, connection_ids: [], settings: '{}' });
+  setVisible(true);
+ }
+ async function save(authorize = false) {
   const values = await form.validate();
   setSaving(true);
   try {
    const body = { ...values };
    if (kind !== 'keys') {
-    if (body.settings?.trim()) body.settings = JSON.parse(body.settings); else delete body.settings;
+    if (body.type === 'colab') body.settings = body.colab;
+    else if (body.settings?.trim()) body.settings = JSON.parse(body.settings); else delete body.settings;
+    delete body.colab;
     body.proxy_id = body.proxy_id || null; body.upstream_id = body.upstream_id || null;
    } else if (body.expires_at) {
     const expires = new Date(body.expires_at);
@@ -110,6 +127,7 @@ function ResourcePage({ kind }: { kind: Kind }) {
     body.expires_at = expires.toISOString();
    } else { body.expires_at = null; }
    const response = editing ? await request.put(`/${kind}/${editing.id}`, body) : await request.post(`/${kind}`, body);
+   if (body.type === 'colab' && body.enabled && (authorize || !editing)) setColabID(response.data.data.id);
    if (kind === 'keys' && !editing) setRevealed(response.data.data.token);
    setVisible(false); await load();
   } catch (error) { Message.error(errorMessage(error)); }
@@ -120,7 +138,7 @@ function ResourcePage({ kind }: { kind: Kind }) {
   if (kind !== 'connections') return rows;
   const query = connectionQuery.trim().toLowerCase();
   return rows.filter((row) => {
-   const matchesQuery = !query || [row.name, row.type, String(row.id)].some((value) => value?.toLowerCase().includes(query));
+   const matchesQuery = !query || [row.name, row.group, row.type, String(row.id)].some((value) => value?.toLowerCase().includes(query));
    const matchesType = !connectionType || row.type === connectionType;
    const matchesStatus = !connectionStatus || (connectionStatus === 'enabled' ? row.enabled : !row.enabled);
    return matchesQuery && matchesType && matchesStatus;
@@ -130,9 +148,10 @@ function ResourcePage({ kind }: { kind: Kind }) {
   { title: t('ID'), dataIndex: 'id', width: 70 }, { title: t('Name'), dataIndex: 'name' },
   ...(kind === 'keys' ? [{ title: t('Prefix'), dataIndex: 'prefix' }, { title: t('Connection IDs'), render: (_: unknown, row: Resource) => row.connection_ids?.join(', ') || t('None') }] : [{ title: t('Type'), dataIndex: 'type' }]),
   ...(kind !== 'proxies' ? [{ title: t('Status'), render: (_: unknown, row: Resource) => <Tag color={row.enabled ? 'green' : 'gray'}>{row.enabled ? t('Enabled') : t('Disabled')}</Tag> }] : []),
-  { title: t('Actions'), width: 390, render: (_: unknown, row: Resource) => <Space><Button size="small" onClick={() => open(row)}>{t('Edit')}</Button>{kind === 'connections' && row.type === 'argo' && <Button size="small" onClick={() => window.location.assign(`/argo/${row.id}`)}>{t('Open Argo')}</Button>}{kind === 'connections' && row.type === 'cloudflare_mcp' && <Button size="small" onClick={() => setOAuthID(row.id)}>{t('Authorize')}</Button>}{kind === 'connections' && <Button size="small" onClick={async () => { try { const { data } = await request.post(`/connections/${row.id}/test`, {}, { timeout: 40000 }); Modal.info({ title: t('Connection test'), okText: t('Done'), content: <pre style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(data.data, null, 2)}</pre> }); } catch (e) { Message.error(errorMessage(e)); } }}>{t('Test')}</Button>}<Popconfirm title={kind === 'keys' ? t('Revoke this key?') : t('Delete this configuration?')} onOk={() => remove(row)}><Button size="small" status="danger">{kind === 'keys' ? t('Revoke') : t('Delete')}</Button></Popconfirm></Space> }
+  { title: t('Actions'), width: 390, render: (_: unknown, row: Resource) => <Space><Button size="small" onClick={() => open(row)}>{t('Edit')}</Button>{kind === 'connections' && row.type === 'argo' && <Button size="small" onClick={() => window.location.assign(`/argo/${row.id}`)}>{t('Open Argo')}</Button>}{kind === 'connections' && row.type === 'colab' && <Button size="small" onClick={() => setColabID(row.id)}>{t('Authorize')}</Button>}{kind === 'connections' && row.type === 'cloudflare_mcp' && <Button size="small" onClick={() => setOAuthID(row.id)}>{t('Authorize')}</Button>}{kind === 'connections' && <Button size="small" onClick={async () => { try { const { data } = await request.post(`/connections/${row.id}/test`, {}, { timeout: 40000 }); Modal.info({ title: t('Connection test'), okText: t('Done'), content: <pre style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(data.data, null, 2)}</pre> }); } catch (e) { Message.error(errorMessage(e)); } }}>{t('Test')}</Button>}<Popconfirm title={kind === 'keys' ? t('Revoke this key?') : t('Delete this configuration?')} onOk={() => remove(row)}><Button size="small" status="danger">{kind === 'keys' ? t('Revoke') : t('Delete')}</Button></Popconfirm></Space> }
  ];
  return <Card>
+  {colabID !== undefined && <ColabAuthorization id={colabID} onClose={() => setColabID(undefined)} />}
   {oauthID !== undefined && <CloudflareAuthorization id={oauthID} onClose={() => setOAuthID(undefined)} />}
   <div className="page-toolbar"><Typography.Title heading={4} style={{ margin: 0 }}>{titles[kind]}</Typography.Title><Space wrap>
    {kind === 'connections' && <>
@@ -145,7 +164,7 @@ function ResourcePage({ kind }: { kind: Kind }) {
   </Space></div>
   <Alert type="info" content={t('Configure protocol settings and routes, then test a connection. Operations follow your task instructions and target account permissions. See docs/protocols.md for settings and tools.')} style={{ marginBottom: 20 }} />
   <Table rowKey="id" loading={loading} data={filteredRows} columns={columns} scroll={{ x: 700 }} pagination={{ pageSize: 20 }} />
-  <Modal title={t(editing ? 'Edit {resource}' : 'Create {resource}', { resource: t(kind === 'keys' ? 'API key' : kind === 'connections' ? 'connection' : 'proxy') })} visible={visible} confirmLoading={saving} onCancel={() => setVisible(false)} onOk={save} unmountOnExit>
+  <Modal title={t(editing ? 'Edit {resource}' : 'Create {resource}', { resource: t(kind === 'keys' ? 'API key' : kind === 'connections' ? 'connection' : 'proxy') })} visible={visible} confirmLoading={saving} onCancel={() => setVisible(false)} onOk={() => save()} unmountOnExit>
    <Form form={form} layout="vertical">
     <Form.Item field="name" label={t('Name')} rules={[{ required: true }]}><Input maxLength={120} /></Form.Item>
     {kind === 'keys' ? <>
@@ -153,11 +172,16 @@ function ResourcePage({ kind }: { kind: Kind }) {
      <Form.Item field="connection_ids" label={t('Allowed connections')} extra={t('An empty selection grants access to no connections.')}><Select mode="multiple" options={connections.map((c) => ({ label: c.name, value: c.id }))} /></Form.Item>
      <Form.Item field="expires_at" label={t('Expiry (optional)')} extra={t('ISO 8601, e.g. 2030-01-01T00:00:00Z')}><Input /></Form.Item>
     </> : <>
-     <Form.Item field="type" label={t('Type')} rules={[{ required: true }]}><Select options={kind === 'connections' ? connectionTypes : ['http', 'https', 'socks5', 'ssh']} onChange={(type) => { if (type === 'cloudflare_mcp' && !editing) form.setFieldValue('settings', '{}'); }} /></Form.Item>
+     <Form.Item field="type" label={t('Type')} rules={[{ required: true }]}><Select disabled={editing?.type === 'colab'} options={kind === 'connections' ? connectionTypes : ['http', 'https', 'socks5', 'ssh']} onChange={(type) => { if (type === 'cloudflare_mcp' && !editing) form.setFieldValue('settings', '{}'); }} /></Form.Item>
      {kind === 'connections' && <Form.Item noStyle shouldUpdate={(previous, current) => previous.type !== current.type}>{(values) => values.type === 'cloudflare_mcp' ? <Alert type="info" content={t('Save this connection, then click Authorize. No API token is needed. Operations use the permissions granted on Cloudflare.')} style={{ marginBottom: 16 }} /> : null}</Form.Item>}
      <Form.Item field={kind === 'connections' ? 'proxy_id' : 'upstream_id'} label={kind === 'connections' ? t('Proxy (optional)') : t('Upstream proxy (optional)')}><Select allowClear options={proxies.filter((p) => kind !== 'proxies' || p.id !== editing?.id).map((p) => ({ label: p.name, value: p.id }))} /></Form.Item>
      {kind === 'connections' && <><Form.Item field="enabled" label={t('Enable')} triggerPropName="checked"><Switch /></Form.Item><Form.Item field="allow_anonymous" label={t('Allow through anonymous MCP listener')} triggerPropName="checked"><Switch /></Form.Item></>}
-     <Form.Item field="settings" label={t('Protocol settings (JSON)')} extra={editing ? t('Leave blank to preserve encrypted settings. Existing credentials are not returned.') : t('Settings are encrypted before storage. See docs/protocols.md for protocol fields.')}><Input.TextArea rows={6} autoComplete="off" /></Form.Item>
+     <Form.Item noStyle shouldUpdate={(previous, current) => previous.type !== current.type || previous.enabled !== current.enabled}>{(values) => values.type === 'colab' ? <>
+      <ColabSettings />
+      {editing && <Button disabled={!values.enabled} loading={saving} onClick={() => void save(true)} style={{ marginTop: 12 }}>{t('Save and authorize')}</Button>}
+     </> :
+      <Form.Item field="settings" label={t('Protocol settings (JSON)')} extra={editing ? t('Leave blank to preserve encrypted settings. Existing credentials are not returned.') : t('Settings are encrypted before storage. See docs/protocols.md for protocol fields.')}><Input.TextArea rows={6} autoComplete="off" /></Form.Item>
+     }</Form.Item>
     </>}
    </Form>
   </Modal>

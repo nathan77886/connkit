@@ -8,6 +8,7 @@ import (
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/nathan77886/connkit/internal/colab"
 	"github.com/nathan77886/connkit/internal/operations"
 	"github.com/nathan77886/connkit/internal/store"
 )
@@ -114,5 +115,82 @@ func registerOperations(server *sdk.Server, s *store.Store, token string, anonym
 			}
 			return result, err
 		}
+	})
+}
+
+// Each tool advertises only the arguments it actually consumes. All listeners
+// use the same authorization, output checks and metadata-only audit middleware.
+func registerColab(server *sdk.Server, service *operations.Service, actor operations.Actor) {
+	type Target struct {
+		ID uint `json:"connection_id"`
+	}
+	type Session struct {
+		Target
+		SessionID string `json:"session_id"`
+	}
+	type Create struct {
+		Target
+		colab.Hardware
+		TTL int `json:"ttl_minutes,omitempty"`
+	}
+	type Run struct {
+		Target
+		colab.Job
+	}
+	type Exec struct {
+		Session
+		colab.Script
+	}
+	type List struct {
+		Session
+		Path string `json:"path,omitempty"`
+	}
+	type Read struct {
+		Session
+		Path string `json:"path"`
+	}
+	type Write struct {
+		Session
+		colab.File
+	}
+	call := func(ctx context.Context, id uint, name string, in colab.Input) (*sdk.CallToolResult, any, error) {
+		out, err := service.Run(ctx, actor, name, operations.Input{ConnectionID: id, Colab: in})
+		switch v := out.(type) {
+		case *colab.RunResult:
+			return &sdk.CallToolResult{IsError: !v.Terminated || v.Failure != "" || v.ErrorName != ""}, out, err
+		case colab.Execution:
+			return &sdk.CallToolResult{IsError: v.ErrorName != ""}, out, err
+		}
+		return nil, out, err
+	}
+	for name, desc := range map[string]string{
+		"colab_usage":    "Get Google Colab Compute Units balance, hourly rate, active assignment count and available accelerators if reported.",
+		"colab_sessions": "List active Colab runtime session IDs, accelerator and managed expiry. Account sessions may consume Compute Units.",
+	} {
+		sdk.AddTool(server, &sdk.Tool{Name: name, Description: desc}, func(ctx context.Context, _ *sdk.CallToolRequest, in Target) (*sdk.CallToolResult, any, error) {
+			return call(ctx, in.ID, name, colab.Input{})
+		})
+	}
+	const hardware = " Choose gpu (NONE, T4, L4, G4, A100, H100) or tpu (V5E1, V6E1) and optional high_mem. Omitted options use connection defaults."
+	sdk.AddTool(server, &sdk.Tool{Name: "colab_session_create", Description: "Allocate a persistent Colab VM. Costs Compute Units until stopped or ttl_minutes expires (connection maximum by default). Prefer colab_run for one job." + hardware}, func(ctx context.Context, _ *sdk.CallToolRequest, in Create) (*sdk.CallToolResult, any, error) {
+		return call(ctx, in.ID, "colab_session_create", colab.Input{Job: colab.Job{Hardware: in.Hardware}, TTL: in.TTL})
+	})
+	sdk.AddTool(server, &sdk.Tool{Name: "colab_session_stop", Description: "Terminate a Colab runtime and discard its local files."}, func(ctx context.Context, _ *sdk.CallToolRequest, in Session) (*sdk.CallToolResult, any, error) {
+		return call(ctx, in.ID, "colab_session_stop", colab.Input{SessionID: in.SessionID})
+	})
+	sdk.AddTool(server, &sdk.Tool{Name: "colab_exec", Description: "Execute Python or !shell on a Colab session. Timeout 1..240 seconds (default 120). Timeout may leave code running. Stop explicitly."}, func(ctx context.Context, _ *sdk.CallToolRequest, in Exec) (*sdk.CallToolResult, any, error) {
+		return call(ctx, in.ID, "colab_exec", colab.Input{SessionID: in.SessionID, Job: colab.Job{Script: in.Script}})
+	})
+	sdk.AddTool(server, &sdk.Tool{Name: "colab_run", Description: "Run Python or !shell on a fresh Colab VM with env, inline files (format text/base64), and fetch_files returned as base64. Costs Compute Units. Timeout 1..240s (default 120). Always attempts release. Check terminated before retrying." + hardware}, func(ctx context.Context, _ *sdk.CallToolRequest, in Run) (*sdk.CallToolResult, any, error) {
+		return call(ctx, in.ID, "colab_run", colab.Input{Job: in.Job})
+	})
+	sdk.AddTool(server, &sdk.Tool{Name: "colab_file_list", Description: "List up to 1000 entries in a Colab runtime directory (root by default)."}, func(ctx context.Context, _ *sdk.CallToolRequest, in List) (*sdk.CallToolResult, any, error) {
+		return call(ctx, in.ID, "colab_file_list", colab.Input{SessionID: in.SessionID, File: colab.File{Path: in.Path}})
+	})
+	sdk.AddTool(server, &sdk.Tool{Name: "colab_file_read", Description: "Read up to 256 KiB from a Colab runtime file as base64."}, func(ctx context.Context, _ *sdk.CallToolRequest, in Read) (*sdk.CallToolResult, any, error) {
+		return call(ctx, in.ID, "colab_file_read", colab.Input{SessionID: in.SessionID, File: colab.File{Path: in.Path}})
+	})
+	sdk.AddTool(server, &sdk.Tool{Name: "colab_file_write", Description: "Create or replace a Colab runtime file (format text or base64, up to 256 KiB)."}, func(ctx context.Context, _ *sdk.CallToolRequest, in Write) (*sdk.CallToolResult, any, error) {
+		return call(ctx, in.ID, "colab_file_write", colab.Input{SessionID: in.SessionID, File: in.File})
 	})
 }

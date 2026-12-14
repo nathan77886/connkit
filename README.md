@@ -43,6 +43,7 @@ The console supports Simplified Chinese and English, follows the browser languag
 - **Redis:** Key scanning, data access, and authorized commands.
 - **MySQL / PostgreSQL:** Schema inspection, parameterized SQL queries, and authorized writes through native database drivers.
 - **SQLite:** Access to database files registered on the ConnKit server.
+- **Google Colab** — Create a `colab` connection and authorize it through Google copy-paste OAuth or import `authorized_user` ADC JSON. Select a proxy that supports HTTPS and WebSocket upgrades. Check Compute Units with `colab_usage`, then use `colab_run(connection_id, code, …)` for a fresh VM with automatic release. Check `terminated`. Persistent sessions expire after 60 minutes by default. See [setup, costs and all nine tool signatures](docs/protocols.md#google-colab).
 - **Cloudflare MCP:** Browser OAuth to the official Cloudflare MCP, encrypted refresh tokens, and registered-route tool forwarding. See [protocol settings](docs/protocols.md#cloudflare-official-mcp-browser-oauth).
 - **HTTPS:** Requests to configured API endpoints, with connection-level authentication, headers, and TLS settings.
 

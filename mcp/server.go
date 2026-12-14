@@ -62,6 +62,7 @@ func NewWithOperations(s *store.Store, anonymous bool, cidrs []netip.Prefix, ori
 		})
 		caller, _, _ := net.SplitHostPort(r.RemoteAddr)
 		registerOperations(server, s, token, anonymous, caller, ops)
+		registerColab(server, ops, operations.Actor{Token: token, Anonymous: anonymous, Caller: caller})
 		return server
 	}, &sdk.StreamableHTTPOptions{Stateless: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

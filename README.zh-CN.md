@@ -43,6 +43,7 @@ ConnKit 通过一个管理控制台集中管理系统连接、凭据和出站代
 - **Redis：** Key 扫描、数据访问及授权命令调用。
 - **MySQL / PostgreSQL：** 通过原生数据库驱动查看表结构、执行参数化 SQL 查询及授权写入。
 - **SQLite：** 访问在 ConnKit 服务端登记的数据库文件。
+- **Google Colab** — 新建 `colab` 连接后，可以通过 Google OAuth 复制粘贴验证码，或导入 `authorized_user` ADC JSON。使用代理时需支持 HTTPS 和 WebSocket 升级。用 `colab_usage` 查看计算单元，再用 `colab_run(connection_id, code, …)` 执行单次任务并自动释放虚拟机。请核对返回的 `terminated`。长期会话默认 60 分钟到期。详见[授权、计费风险及九个工具签名](docs/protocols.md#google-colab)。
 - **Cloudflare MCP：** 在后台通过浏览器登录官方 MCP 并授权，加密保存和续期凭据，通过登记的连接调用工具。详见[协议文档](docs/protocols.md#cloudflare-official-mcp-browser-oauth)。
 - **HTTPS：** 调用已配置的 API 地址，使用连接级认证、请求头和 TLS 设置。
 

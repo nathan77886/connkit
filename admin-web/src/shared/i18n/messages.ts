@@ -1,5 +1,16 @@
 // English source messages are the typed keys; protocol identifiers stay unchanged.
 export const zhCN = {
+ 'Save and authorize': '保存并授权', 'Group (optional)': '分组（可选）', 'Default accelerator': '默认加速器', 'High memory by default': '默认使用高内存',
+ 'Maximum session lifetime (minutes)': '会话最长使用时间（分钟）',
+ 'Save before authorizing Google. Sessions consume Compute Units until stopped. Prefer colab_run for single jobs.': '保存连接后再授权 Google。会话停止前会持续消耗计算单元，单次任务建议使用 colab_run。',
+ 'Google Colab authorization': 'Google Colab 授权', 'Authorized': '已授权', 'Not authorized': '未授权', 'Refreshable': '可刷新',
+ 'Access token expires {date}': '访问令牌到期时间 {date}', 'Start Google authorization': '开始 Google 授权',
+ 'Invalid Google authorization link': 'Google 授权链接无效', 'Open Google and copy the verification code': '打开 Google 授权页并复制验证码',
+ 'Verification code (valid for 10 minutes)': '粘贴验证码（授权流程 10 分钟内有效）', 'Submit code': '提交验证码',
+ 'Import Google ADC': '导入 Google ADC',
+ 'Paste authorized_user JSON with Colab and userinfo.email scopes. Credentials are encrypted on the server.': '粘贴已授权 Colab 和 userinfo.email 的 authorized_user JSON。凭据在服务端加密保存。',
+ 'Test after authorization. Stop all sessions before changing or clearing credentials. Revoke upstream access in Google.': '授权后请测试连接。更换或清除凭据前请停止所有会话。如需撤销上游授权，请前往 Google 账号设置。',
+ 'Remove local Google credentials and pending authorization?': '清除本地 Google 凭据和待完成的授权？', 'Clear credentials': '清除凭据',
  'Requested permissions': '申请权限', 'Read zones': '查看域名', 'Read DNS': '查看 DNS', 'Edit DNS': '编辑 DNS',
  'Read R2': '查看 R2', 'Edit R2': '编辑 R2', 'Read R2 objects': '读取 R2 对象', 'Edit R2 objects': '编辑 R2 对象',
  "Authorize": "授权",

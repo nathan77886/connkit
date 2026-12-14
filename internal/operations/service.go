@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nathan77886/connkit/internal/cloudflaremcp"
+	"github.com/nathan77886/connkit/internal/colab"
 	"github.com/nathan77886/connkit/internal/store"
 )
 
@@ -28,6 +29,7 @@ type Actor struct {
 
 // Input contains only operation data, never target addresses or credentials.
 type Input struct {
+	Colab         colab.Input               `json:"-"`
 	ToolName      string                    `json:"tool_name,omitempty"`
 	ToolArguments map[string]any            `json:"tool_arguments,omitempty"`
 	ToolCalls     []cloudflaremcp.BatchCall `json:"calls,omitempty"`
@@ -66,6 +68,7 @@ type Input struct {
 
 // Settings are encrypted per connection. Target credentials determine upstream permissions.
 type Settings struct {
+	colab.Settings
 	AliyunRPC         *AliyunRPCSettings `json:"aliyun_rpc,omitempty"`
 	Entrance          string             `json:"entrance"`
 	APIKey            string             `json:"api_key"`
@@ -128,12 +131,24 @@ func (s *Service) Run(ctx context.Context, a Actor, tool string, in Input) (out 
 	if seconds <= 0 || seconds > 120 {
 		seconds = 30
 	}
+	if strings.HasPrefix(tool, "colab_") && c.Type != store.Colab {
+		return nil, errors.New("select a Colab connection")
+	}
+	if c.Type == store.Colab && (tool == "colab_exec" || tool == "colab_run") {
+		seconds = 240
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
 	defer cancel()
 	if in.Limit <= 0 || in.Limit > MaxRows {
 		in.Limit = 100
 	}
 	switch {
+	case c.Type == store.Colab:
+		owner := store.Digest(a.Token)
+		if a.Anonymous {
+			owner = store.Digest("anonymous:" + a.Caller)
+		}
+		out, err = (colab.Service{Store: s.Store}).Run(ctx, c, owner, tool, cfg.Settings, in.Colab)
 	case tool == "connection_test":
 		out, err = s.test(ctx, c, cfg)
 	case c.Type == "cloudflare_mcp":
