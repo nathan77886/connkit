@@ -191,6 +191,8 @@ type Usage struct {
 	Balance      *float64 `json:"currentBalance"`
 	Hourly       *float64 `json:"consumptionRateHourly"`
 	Count        *int     `json:"assignmentsCount"`
+	GPUs         []string `json:"eligibleGpus,omitempty"`
+	TPUs         []string `json:"eligibleTpus,omitempty"`
 	Accelerators []string `json:"eligibleAccelerators,omitempty"`
 }
 
@@ -251,9 +253,25 @@ func (cl client) mutate(ctx context.Context, path string, q url.Values, out *ass
 	lookup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	var existing assignment
-	if cl.request(lookup, "GET", path, q, nil, "", nil, &existing) == nil && identifier.MatchString(existing.Endpoint) {
+	lookupErr := cl.request(lookup, "GET", path, q, nil, "", nil, &existing)
+	if lookupErr == nil && identifier.MatchString(existing.Endpoint) {
 		*out = existing
 		return errors.New("lost Colab allocation response, releasing recovered runtime")
+	}
+	if lookupErr == nil && existing.Endpoint == "" {
+		if errors.Is(err, statusError(http.StatusServiceUnavailable)) {
+			spec := q.Get("accelerator")
+			if spec == "" {
+				spec = "CPU"
+			}
+			if q.Get("shape") == "hm" {
+				spec += " (high-mem)"
+			}
+			return fmt.Errorf("Colab accelerator %s temporarily unavailable (HTTP 503): no capacity right now; verified no runtime allocated", spec)
+		}
+		if err != nil {
+			return fmt.Errorf("Colab allocation failed (%v); verified no runtime allocated", err)
+		}
 	}
 	return errors.New("unknown Colab allocation outcome, check colab_sessions before retrying")
 }

@@ -375,3 +375,37 @@ func TestRuntimeProxyHostWhitelist(t *testing.T) {
 		}
 	}
 }
+
+func TestColabUsageEligibleListsAnd503CapacityError(t *testing.T) {
+	s, c := fixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"access_token":"oauth-secret","expires_in":3600,"token_type":"Bearer"}`)
+		case r.URL.Path == "/tun/m/ccu-info":
+			fmt.Fprint(w, ")]}'\n{\"currentBalance\":123.5,\"consumptionRateHourly\":0,\"assignmentsCount\":0,\"eligibleGpus\":[\"H100\",\"A100\",\"T4\"],\"eligibleTpus\":[\"V6E1\",\"V5E1\"]}")
+		case r.URL.Path == "/tun/m/assign" && r.Method == "GET":
+			fmt.Fprint(w, ")]}'\n{\"token\":\"xsrf-ok\"}")
+		case r.URL.Path == "/tun/m/assign" && r.Method == "POST":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	if err := s.Import(t.Context(), c.ID, adc); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.Run(t.Context(), c, "owner", "colab_usage", defaults, Input{})
+	if err != nil {
+		t.Fatalf("colab_usage failed: %v", err)
+	}
+	u := v.(Usage)
+	if len(u.GPUs) != 3 || u.GPUs[0] != "H100" || len(u.TPUs) != 2 || u.TPUs[0] != "V6E1" {
+		t.Fatalf("unexpected eligible lists: %+v", u)
+	}
+	hm := true
+	_, err = s.Run(t.Context(), c, "owner", "colab_run", defaults, Input{Job: Job{Hardware: Hardware{GPU: "H100", HighMem: &hm}, Script: Script{Code: "print(1)"}}})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 503") || !strings.Contains(err.Error(), "H100 (high-mem)") || !strings.Contains(err.Error(), "verified no runtime allocated") {
+		t.Fatalf("expected clear 503 capacity error, got: %v", err)
+	}
+}
