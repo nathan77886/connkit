@@ -48,15 +48,39 @@ func (a Actor) owner() string {
 
 // Service coordinates storage grants and one-time target delivery.
 type Service struct {
-	Store   *store.Store
-	cloud   func(context.Context, *store.Store, Config) (Cloud, error)
-	deliver func(context.Context, *store.Store, store.Connection, store.File, string) error
-	tasks   *archiveTasks
+	Store        *store.Store
+	cloud        func(context.Context, *store.Store, Config) (Cloud, error)
+	siteCloud    func(context.Context, *store.Store, Config) (Cloud, error)
+	deliver      func(context.Context, *store.Store, store.Connection, store.File, string) error
+	tasks        *archiveTasks
+	siteTasks    *siteSyncTasks
+	retryBackoff time.Duration
 }
 
 // New constructs the S3 and SSH implementation.
 func New(s *store.Store) *Service {
-	return &Service{Store: s, cloud: newCloud, deliver: deliverSSH, tasks: &archiveTasks{items: make(map[string]*archiveTask)}}
+	return &Service{
+		Store:     s,
+		cloud:     newCloud,
+		siteCloud: newSiteSyncCloud,
+		deliver:   deliverSSH,
+		tasks:     &archiveTasks{items: make(map[string]*archiveTask)},
+		siteTasks: &siteSyncTasks{items: make(map[string]*siteSyncTask)},
+	}
+}
+
+func joinObjectKey(prefix string, parts ...string) string {
+	trimmed := strings.Trim(prefix, "/")
+	all := make([]string, 0, len(parts)+1)
+	if trimmed != "" {
+		all = append(all, trimmed)
+	}
+	for _, p := range parts {
+		if p != "" {
+			all = append(all, strings.TrimPrefix(p, "/"))
+		}
+	}
+	return strings.Join(all, "/")
 }
 
 const maxArchiveBytes = int64(200 << 30)
@@ -228,7 +252,7 @@ func (s *Service) runArchive(task *archiveTask, config Config) {
 			set(func(v *ArchiveUpload) { v.Failed++ })
 			continue
 		}
-		key := task.Prefix + "/" + task.ID + "/" + name
+		key := joinObjectKey(task.Prefix, task.ID, name)
 		err = uploader.Upload(context.Background(), key, body, int64(entry.UncompressedSize64))
 		_ = body.Close()
 		if err != nil {
@@ -417,7 +441,7 @@ func (s *Service) Prepare(ctx context.Context, actor Actor, in PrepareInput) (Pr
 	if err != nil {
 		return Prepared{}, err
 	}
-	file := store.File{ID: id, Owner: actor.owner(), ConnectionID: in.ConnectionID, StorageProfile: config.Profile, Destination: in.Destination, Name: in.Name, Size: in.Size, SHA256: strings.ToLower(in.SHA256), ObjectKey: config.Prefix + "/" + id + "/" + in.Name, ConfigDigest: revision, Status: "prepared", ExpiresAt: time.Now().Add(24 * time.Hour)}
+	file := store.File{ID: id, Owner: actor.owner(), ConnectionID: in.ConnectionID, StorageProfile: config.Profile, Destination: in.Destination, Name: in.Name, Size: in.Size, SHA256: strings.ToLower(in.SHA256), ObjectKey: joinObjectKey(config.Prefix, id, in.Name), ConfigDigest: revision, Status: "prepared", ExpiresAt: time.Now().Add(24 * time.Hour)}
 	cloud, err := s.cloud(ctx, s.Store, config)
 	if err != nil {
 		return Prepared{}, err

@@ -48,7 +48,7 @@ export function StoragePage() {
  }, [configForm]);
  async function save() {
   const values = await configForm.validate(); setSaving(true);
-  try { await request.put('/storage', { ...values, profile, proxy_id: values.proxy_id || null }); setConfigured(true); configForm.setFieldsValue({ access_key: '', secret_key: '', session_token: '', clear_session_token: false }); const listed = await request.get('/storage/profiles'); setProfiles(listed.data.data); Message.success(t('Cloud storage configuration saved')); }
+  try { await request.put('/storage', { ...values, profile, prefix: values.prefix ?? '', proxy_id: values.proxy_id || null }); setConfigured(true); configForm.setFieldsValue({ access_key: '', secret_key: '', session_token: '', clear_session_token: false }); const listed = await request.get('/storage/profiles'); setProfiles(listed.data.data); Message.success(t('Cloud storage configuration saved')); }
   catch (error) { Message.error(errorMessage(error)); }
   finally { setSaving(false); }
  }
@@ -92,7 +92,7 @@ export function StoragePage() {
     <Form.Item field="endpoint" label={t('S3 endpoint')} rules={[{ required: true }]}><Input placeholder="https://s3.us-east-1.amazonaws.com" /></Form.Item>
     <Form.Item field="region" label={t('Region')} rules={[{ required: true }]}><Input placeholder="us-east-1" /></Form.Item>
     <Form.Item field="bucket" label={t('Bucket')} rules={[{ required: true }]}><Input /></Form.Item>
-    <Form.Item field="prefix" label={t('Object prefix')}><Input placeholder="connkit" /></Form.Item>
+    <Form.Item field="prefix" label={t('Object prefix')} extra={t('Leave blank to sync to the bucket root.')}><Input placeholder={t('Optional, e.g. connkit')} /></Form.Item>
     <Form.Item field="access_key" label={t('Access key')}><Input.Password autoComplete="new-password" placeholder={configured ? t('Leave blank to preserve') : ''} /></Form.Item>
     <Form.Item field="secret_key" label={t('Secret key')}><Input.Password autoComplete="new-password" placeholder={configured ? t('Leave blank to preserve') : ''} /></Form.Item>
     <Form.Item field="session_token" label={t('Session token (optional)')}><Input.Password autoComplete="new-password" /></Form.Item>

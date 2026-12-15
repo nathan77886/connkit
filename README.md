@@ -47,9 +47,9 @@ The console supports Simplified Chinese and English, follows the browser languag
 - **Cloudflare MCP:** Browser OAuth to the official Cloudflare MCP, encrypted refresh tokens, and registered-route tool forwarding. See [protocol settings](docs/protocols.md#cloudflare-official-mcp-browser-oauth).
 - **HTTPS:** Requests to configured API endpoints, with connection-level authentication, headers, and TLS settings.
 
-### File uploads
+### File uploads and static site sync
 
-Configure a private S3-compatible bucket, upload directly using a temporary PUT URL, and let an authorized SSH target download through a temporary GET URL. Storage credentials remain on the server; target files are verified and existing destinations are not overwritten. See [file transfers](docs/file-transfers.md) for setup, CORS, target requirements, and MCP tools.
+Configure private S3/R2 storage profiles (with optional prefix or empty prefix for bucket root), upload directly using a temporary PUT URL for SSH target delivery, or stream a ZIP archive to `POST /mcp/site-sync` for incremental two-phase static site publishing to S3/R2 without distributing storage credentials to client machines. See [file transfers](docs/file-transfers.md) for setup, CORS, target requirements, HTTP endpoints, and MCP tools.
 
 ### Outbound proxies
 

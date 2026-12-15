@@ -23,7 +23,7 @@ ConnKit uses the official AWS SDK for Go v2 with an explicit endpoint and creden
 - **Bucket:** An existing private bucket.
 - **Access key / Secret key:** Explicit storage credentials, encrypted in the local configuration database. GET configuration responses return neither value.
 - **Session token:** Optional temporary AWS credentials. Blank credential fields preserve existing values; use **Clear saved session token** to remove an old token.
-- **Object prefix:** Defaults to `connkit`. Each upload receives a random object ID under this prefix.
+- **Object prefix:** Optional key prefix under the bucket (leave empty to sync to the bucket root). Single-file transfers receive a random object ID under the configured prefix (or at the bucket root when empty).
 - **Path-style addressing:** Enable for providers that require it.
 - **Allow HTTP:** An explicit opt-in for trusted HTTP endpoints; otherwise HTTPS is required. Certificate verification remains enabled for HTTPS.
 - **Storage proxy:** Optional proxy for ConnKit's S3 metadata and cleanup requests.
@@ -111,7 +111,66 @@ Input: `{"id":"<file.id>"}`. Returns metadata and status without signed URLs or 
 
 Input: `{"id":"<file.id>"}`. Removes the staged cloud object, leaving the target file unchanged. Cleanup cannot run while delivery is in progress.
 
-The authenticated listener binds files to their API key identity. Revoked/expired keys and removed connection grants lose access. The anonymous listener uses one shared anonymous identity, restricted to its permitted SSH connections. Admin transfers have a separate identity.
+### `files_storage_profiles`
+
+Input: `{}`. Lists configured S3/R2 storage profiles (`profile`, `enabled`, `endpoint`, `bucket`, `prefix`) without exposing credentials.
+
+### `files_site_sync_status`
+
+Input: `{"task_id":"<task_id>"}`. Returns the status and statistics of an asynchronous static site sync submitted to `POST /mcp/site-sync`, without exposing credentials.
+
+The authenticated listener binds files and sync tasks to their API key identity. Revoked/expired keys and removed connection grants lose access. The anonymous listener uses one shared anonymous identity, restricted to its permitted SSH connections and CIDR policy. Admin transfers have a separate identity.
+
+## Static site incremental sync (ZIP to S3/R2)
+
+For publishing static sites (such as Cocos Creator or SPA builds containing thousands of files) directly to an S3/R2 bucket without distributing bucket credentials to developer machines, ConnKit provides streaming ZIP incremental sync endpoints on both MCP listeners (authenticated `:8081` and unauthenticated `:8082`, reusing each listener's auth, Origin, and CIDR checks).
+
+### `POST /mcp/site-sync`
+
+Query parameters:
+
+- `profile` (optional, default `default`): Configured and enabled storage profile name. Profiles with `prefix: ""` sync directly to the bucket root.
+- `prune` (optional, `false` or `true`, default `false`): When `true`, deletes stale remote objects under the profile prefix that are absent from the ZIP archive. Prune runs **only** when all uploads succeed with zero failures.
+- `strip_root` (optional, `false` or `true`, default `false`): When `true` and every file in the ZIP shares a single top-level directory (for example `web-mobile/index.html`), strips that top-level directory before computing object keys.
+
+Request body: Raw ZIP archive bytes (streamed to a temporary file; never buffered in memory). Limits: max 1 GiB compressed ZIP, max 2 GiB total uncompressed bytes, max 50,000 files. Zip Slip (`..`), absolute paths, drive-letter prefixes, control characters, duplicate paths, and symbolic links are rejected before accepting the task. Temporary ZIP files are always removed when the task completes or fails.
+
+Response: `202 Accepted` with task JSON:
+
+```json
+{
+  "task_id": "sync_...",
+  "profile": "wanghu-cocos",
+  "bucket": "wanghu-cocos",
+  "prefix": "",
+  "status": "queued",
+  "prune": true,
+  "strip_root": true,
+  "total_files": 9808,
+  "uploaded_files": 0,
+  "skipped_files": 0,
+  "deleted_files": 0,
+  "failed_files": 0,
+  "total_bytes": 302000000,
+  "uploaded_bytes": 0,
+  "skipped_bytes": 0,
+  "started_at": "2026-12-15T12:00:00Z",
+  "duration_ms": 0
+}
+```
+
+### `GET /mcp/site-sync-tasks/{id}`
+
+Returns `200 OK` with the latest task status (`queued`, `scanning`, `syncing`, `pruning`, `succeeded`, or `failed`), file/byte counters, `finished_at`, `duration_ms`, and sanitized `error` summary on failure. Equivalent to calling the `files_site_sync_status` MCP tool.
+
+### Sync behavior
+
+- **Incremental diff:** Lists existing objects under the profile prefix with paginated `ListObjectsV2`, computes local MD5 + size while streaming from the ZIP, and skips objects whose remote `Size` and single-part `ETag` (unquoted, without `-`) match.
+- **Two-phase publishing:** Uploads regular static assets first with a bounded worker pool (16 workers) and exponential-backoff retries (up to 3 retries on HTTP 408/429/5xx and transient network errors). Entry/manifest files (`settings.json`, `application.js`, `manifest.json`, `version.json`, `import-map.json`, `sw.js`, etc.) and finally `*.html` are uploaded only after all assets succeed.
+- **Headers:** Sets explicit `Content-Type` for web and Cocos Creator asset extensions (`.html`, `.js`, `.mjs`, `.css`, `.json`, `.wasm`, images, audio/video, fonts, `.bin`, `.cconb`, `.astc`, `.pkm`, `.ktx`, `.atlas`, `.plist`, `.fnt`, `.map`, etc.) and `Cache-Control`:
+  - Entry/manifest files (`*.html`, `settings.json`, `application.js`, `manifest.json`, `version.json`, `import-map.json`, `sw.js`): `no-cache, must-revalidate`
+  - Content-hashed assets (`name.<5+ hex>.ext`): `public, max-age=31536000, immutable`
+  - Other static assets: `public, max-age=3600`
 
 ## Expiration and recovery
 

@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/nathan77886/connkit/internal/route"
 	"github.com/nathan77886/connkit/internal/store"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -56,8 +59,8 @@ func (c *Config) Normalize() error {
 	if c.Region == "" {
 		c.Region = "us-east-1"
 	}
-	if c.Prefix == "" {
-		c.Prefix = "connkit"
+	if strings.ContainsAny(c.Prefix, "\\\r\n\x00") {
+		return errors.New("invalid object prefix")
 	}
 	c.Prefix = strings.Trim(c.Prefix, "/")
 	if c.MaxFileSizeMB == 0 {
@@ -70,7 +73,7 @@ func (c *Config) Normalize() error {
 	if c.Bucket == "" || strings.ContainsAny(c.Bucket, "/\\\r\n") || c.AccessKey == "" || c.SecretKey == "" {
 		return errors.New("bucket and S3 credentials required")
 	}
-	if c.Prefix == "" || path.Clean(c.Prefix) != c.Prefix || strings.HasPrefix(c.Prefix, "..") || strings.ContainsAny(c.Prefix, "\\\r\n\x00") {
+	if c.Prefix != "" && (path.Clean(c.Prefix) != c.Prefix || c.Prefix == "." || c.Prefix == ".." || strings.HasPrefix(c.Prefix, "../")) {
 		return errors.New("invalid object prefix")
 	}
 	if c.MaxFileSizeMB < 1 || c.MaxFileSizeMB > 5120 {
@@ -97,12 +100,32 @@ type Cloud interface {
 }
 
 type s3Cloud struct {
-	client *s3.Client
-	bucket string
+	client    *s3.Client
+	bucket    string
+	transport *http.Transport
+}
+
+// RemoteObject describes an existing object returned by S3 listing.
+type RemoteObject struct {
+	Key  string
+	Size int64
+	ETag string
+}
+
+// PutObjectOptions carries HTTP metadata for static site uploads.
+type PutObjectOptions struct {
+	ContentType  string
+	CacheControl string
 }
 
 type archiveUploader interface {
 	Upload(context.Context, string, io.Reader, int64) error
+}
+
+type siteSyncCloud interface {
+	ListObjects(ctx context.Context, prefix string) ([]RemoteObject, error)
+	PutObject(ctx context.Context, key string, body io.Reader, size int64, opts PutObjectOptions) error
+	DeleteObjects(ctx context.Context, keys []string) error
 }
 
 func newCloud(_ context.Context, s *store.Store, c Config) (Cloud, error) {
@@ -114,7 +137,39 @@ func newCloud(_ context.Context, s *store.Store, c Config) (Cloud, error) {
 		o.UsePathStyle = c.ForcePathStyle
 		o.RetryMaxAttempts = 1
 	})
-	return &s3Cloud{client: client, bucket: c.Bucket}, nil
+	return &s3Cloud{client: client, bucket: c.Bucket, transport: transport}, nil
+}
+
+func newSiteSyncCloud(_ context.Context, s *store.Store, c Config) (Cloud, error) {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return (&route.Dialer{Store: s}).DialContext(ctx, c.ProxyID, address)
+		},
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+	}
+	client := s3.NewFromConfig(aws.Config{
+		Region:                     c.Region,
+		Credentials:                credentials.NewStaticCredentialsProvider(c.AccessKey, c.SecretKey, c.SessionToken),
+		HTTPClient:                 &http.Client{Transport: transport, Timeout: 120 * time.Second},
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
+	}, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(c.Endpoint)
+		o.UsePathStyle = c.ForcePathStyle
+		o.RetryMaxAttempts = 1
+	})
+	return &s3Cloud{client: client, bucket: c.Bucket, transport: transport}, nil
+}
+
+func (c *s3Cloud) Close() error {
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
+	return nil
 }
 func (c *s3Cloud) SignPut(ctx context.Context, key string, size int64) (UploadGrant, error) {
 	if size <= 0 {
@@ -154,6 +209,71 @@ func (c *s3Cloud) Delete(ctx context.Context, key string) error {
 	_, err := c.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(key)})
 	if err != nil {
 		return errors.New("cloud object cleanup failed")
+	}
+	return nil
+}
+
+func (c *s3Cloud) ListObjects(ctx context.Context, prefix string) ([]RemoteObject, error) {
+	input := &s3.ListObjectsV2Input{Bucket: aws.String(c.bucket)}
+	if trimmed := strings.Trim(prefix, "/"); trimmed != "" {
+		input.Prefix = aws.String(trimmed + "/")
+	}
+	paginator := s3.NewListObjectsV2Paginator(c.client, input)
+	var out []RemoteObject
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, obj := range page.Contents {
+			out = append(out, RemoteObject{
+				Key:  aws.ToString(obj.Key),
+				Size: aws.ToInt64(obj.Size),
+				ETag: aws.ToString(obj.ETag),
+			})
+		}
+	}
+	return out, nil
+}
+
+func (c *s3Cloud) PutObject(ctx context.Context, key string, body io.Reader, size int64, opts PutObjectOptions) error {
+	input := &s3.PutObjectInput{
+		Bucket:        aws.String(c.bucket),
+		Key:           aws.String(key),
+		Body:          body,
+		ContentLength: aws.Int64(size),
+	}
+	if opts.ContentType != "" {
+		input.ContentType = aws.String(opts.ContentType)
+	}
+	if opts.CacheControl != "" {
+		input.CacheControl = aws.String(opts.CacheControl)
+	}
+	_, err := c.client.PutObject(ctx, input, s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware))
+	return err
+}
+
+func (c *s3Cloud) DeleteObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	objects := make([]s3types.ObjectIdentifier, len(keys))
+	for i, key := range keys {
+		objects[i] = s3types.ObjectIdentifier{Key: aws.String(key)}
+	}
+	out, err := c.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket: aws.String(c.bucket),
+		Delete: &s3types.Delete{
+			Objects: objects,
+			Quiet:   aws.Bool(true),
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if len(out.Errors) > 0 {
+		sample := out.Errors[0]
+		return fmt.Errorf("failed to delete %d objects (e.g. %s: %s)", len(out.Errors), aws.ToString(sample.Key), aws.ToString(sample.Code))
 	}
 	return nil
 }

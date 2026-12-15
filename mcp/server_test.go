@@ -1,8 +1,13 @@
 package mcp
 
 import (
+	"archive/zip"
 	"bytes"
+	"crypto/md5"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"github.com/nathan77886/connkit/internal/files"
 	"github.com/nathan77886/connkit/internal/store"
 	"io"
 	"net/http"
@@ -10,7 +15,9 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestListenerAuthenticationAndProtocolDiscovery(t *testing.T) {
@@ -93,7 +100,7 @@ func TestToolRegistrationAuditAndLiveCIDRPolicy(t *testing.T) {
 		return w
 	}
 	w := request("tools/list", `{}`)
-	for _, name := range []string{"db_query", "ssh_exec", "https_request", "k8s_request", "k8s_get", "argo_request", "mongo_find", "redis_scan", "sftp_read", "connection_test", "onepanel_request", "onepanel_logs", "onepanel_exec", "files_upload_status", "files_storage_profiles", "cloudflare_tools", "cloudflare_call", "cloudflare_batch_call"} {
+	for _, name := range []string{"db_query", "ssh_exec", "https_request", "k8s_request", "k8s_get", "argo_request", "mongo_find", "redis_scan", "sftp_read", "connection_test", "onepanel_request", "onepanel_logs", "onepanel_exec", "files_upload_status", "files_site_sync_status", "files_storage_profiles", "cloudflare_tools", "cloudflare_call", "cloudflare_batch_call"} {
 		if !strings.Contains(w.Body.String(), name) {
 			t.Fatalf("missing %s: %s", name, w.Body)
 		}
@@ -186,5 +193,201 @@ func TestColabInputSchemaAndGrants(t *testing.T) {
 		if r.ConnectionID != 1 || r.Status != "error" {
 			t.Error("audit", r)
 		}
+	}
+}
+
+func TestSiteSyncHTTPRoutesAndMCPTool(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "config.db"), base64.StdEncoding.EncodeToString(make([]byte, 32)), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	var mu sync.Mutex
+	objects := map[string][]byte{}
+	mockS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>wanghu-cocos</Name><IsTruncated>false</IsTruncated></ListBucketResult>`))
+		case r.Method == http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			sum := md5.Sum(body)
+			key := strings.TrimPrefix(r.URL.Path, "/wanghu-cocos/")
+			mu.Lock()
+			objects[key] = body
+			mu.Unlock()
+			w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	defer mockS3.Close()
+
+	fs := files.New(s)
+	if err := fs.SaveConfig(t.Context(), files.Config{
+		Profile:        "wanghu-cocos",
+		Enabled:        true,
+		Endpoint:       mockS3.URL,
+		Region:         "auto",
+		Bucket:         "wanghu-cocos",
+		AccessKey:      "r2-access-secret",
+		SecretKey:      "r2-secret-value",
+		Prefix:         "",
+		ForcePathStyle: true,
+		AllowHTTP:      true,
+		MaxFileSizeMB:  512,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	token1, digest1, err := store.Token("ck_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token2, digest2, err := store.Token("ck_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []store.Key{
+		{Name: "agent-1", Digest: digest1, Enabled: true},
+		{Name: "agent-2", Digest: digest2, Enabled: true},
+	} {
+		if err := s.DB.Create(&k).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	for name, content := range map[string]string{
+		"web-mobile/index.html":        "<html>ok</html>",
+		"web-mobile/assets/app.a1b2c.js": "console.log(1)",
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte(content))
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Authenticated listener (8081)
+	authHandler := New(s, false, nil, nil)
+	unauthReq := httptest.NewRequest(http.MethodPost, "http://localhost/mcp/site-sync?profile=wanghu-cocos", bytes.NewReader(zipBuf.Bytes()))
+	unauthW := httptest.NewRecorder()
+	authHandler.ServeHTTP(unauthW, unauthReq)
+	if unauthW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without bearer token, got %d", unauthW.Code)
+	}
+
+	badParamReq := httptest.NewRequest(http.MethodPost, "http://localhost/mcp/site-sync?profile=wanghu-cocos&prune=maybe", bytes.NewReader(zipBuf.Bytes()))
+	badParamReq.Header.Set("Authorization", "Bearer "+token1)
+	badParamW := httptest.NewRecorder()
+	authHandler.ServeHTTP(badParamW, badParamReq)
+	if badParamW.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid prune param, got %d", badParamW.Code)
+	}
+
+	postReq := httptest.NewRequest(http.MethodPost, "http://localhost/mcp/site-sync?profile=wanghu-cocos&prune=false&strip_root=true", bytes.NewReader(zipBuf.Bytes()))
+	postReq.Header.Set("Authorization", "Bearer "+token1)
+	postW := httptest.NewRecorder()
+	authHandler.ServeHTTP(postW, postReq)
+	if postW.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d: %s", postW.Code, postW.Body.String())
+	}
+	var created files.SiteSyncTask
+	if err := json.Unmarshal(postW.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.TaskID == "" || created.Profile != "wanghu-cocos" || created.Bucket != "wanghu-cocos" || created.Prefix != "" {
+		t.Fatalf("unexpected created task: %+v", created)
+	}
+
+	// Owner isolation: another API key cannot read token1's task.
+	otherReq := httptest.NewRequest(http.MethodGet, "http://localhost/mcp/site-sync-tasks/"+created.TaskID, nil)
+	otherReq.Header.Set("Authorization", "Bearer "+token2)
+	otherW := httptest.NewRecorder()
+	authHandler.ServeHTTP(otherW, otherReq)
+	if otherW.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for another API key, got %d", otherW.Code)
+	}
+
+	// Poll GET /mcp/site-sync-tasks/{id} until succeeded.
+	deadline := time.Now().Add(5 * time.Second)
+	var final files.SiteSyncTask
+	for time.Now().Before(deadline) {
+		getReq := httptest.NewRequest(http.MethodGet, "http://localhost/mcp/site-sync-tasks/"+created.TaskID, nil)
+		getReq.Header.Set("Authorization", "Bearer "+token1)
+		getW := httptest.NewRecorder()
+		authHandler.ServeHTTP(getW, getReq)
+		if getW.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", getW.Code, getW.Body.String())
+		}
+		if err := json.Unmarshal(getW.Body.Bytes(), &final); err != nil {
+			t.Fatal(err)
+		}
+		if final.Status == "succeeded" || final.Status == "failed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if final.Status != "succeeded" || final.UploadedFiles != 2 {
+		t.Fatalf("unexpected final task: %+v", final)
+	}
+
+	// Query via MCP tool files_site_sync_status.
+	mcpReq := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"files_site_sync_status","arguments":{"task_id":"`+created.TaskID+`"}}}`))
+	mcpReq.Header.Set("Authorization", "Bearer "+token1)
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set("Accept", "application/json, text/event-stream")
+	mcpReq.Header.Set("MCP-Protocol-Version", "2025-11-25")
+	mcpW := httptest.NewRecorder()
+	authHandler.ServeHTTP(mcpW, mcpReq)
+	if mcpW.Code != http.StatusOK || !strings.Contains(mcpW.Body.String(), `"status":"succeeded"`) || strings.Contains(mcpW.Body.String(), "r2-secret-value") {
+		t.Fatalf("unexpected files_site_sync_status response: %d %s", mcpW.Code, mcpW.Body.String())
+	}
+
+	// 2. Anonymous listener (8082) with CIDR restriction and allowed call.
+	cidrBlocked := New(s, true, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, nil)
+	blockedReq := httptest.NewRequest(http.MethodPost, "http://localhost/mcp/site-sync?profile=wanghu-cocos", bytes.NewReader(zipBuf.Bytes()))
+	blockedW := httptest.NewRecorder()
+	cidrBlocked.ServeHTTP(blockedW, blockedReq)
+	if blockedW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on CIDR-blocked anonymous listener, got %d", blockedW.Code)
+	}
+
+	anonHandler := New(s, true, nil, nil)
+	anonPost := httptest.NewRequest(http.MethodPost, "http://localhost/mcp/site-sync?profile=wanghu-cocos&strip_root=true", bytes.NewReader(zipBuf.Bytes()))
+	anonW := httptest.NewRecorder()
+	anonHandler.ServeHTTP(anonW, anonPost)
+	if anonW.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on anonymous listener, got %d: %s", anonW.Code, anonW.Body.String())
+	}
+	var anonTask files.SiteSyncTask
+	if err := json.Unmarshal(anonW.Body.Bytes(), &anonTask); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		getReq := httptest.NewRequest(http.MethodGet, "http://localhost/mcp/site-sync-tasks/"+anonTask.TaskID, nil)
+		getW := httptest.NewRecorder()
+		anonHandler.ServeHTTP(getW, getReq)
+		if getW.Code != http.StatusOK {
+			t.Fatalf("expected 200 on anon status, got %d", getW.Code)
+		}
+		if err := json.Unmarshal(getW.Body.Bytes(), &anonTask); err != nil {
+			t.Fatal(err)
+		}
+		if anonTask.Status == "succeeded" || anonTask.Status == "failed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if anonTask.Status != "succeeded" {
+		t.Fatalf("expected anon task succeeded, got %+v", anonTask)
 	}
 }
