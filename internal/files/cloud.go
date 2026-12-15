@@ -33,10 +33,59 @@ type Config struct {
 	SecretKey         string `json:"secret_key"`
 	SessionToken      string `json:"session_token"`
 	Prefix            string `json:"prefix"`
-	ForcePathStyle    bool   `json:"force_path_style"`
-	AllowHTTP         bool   `json:"allow_http"`
-	ProxyID           *uint  `json:"proxy_id"`
-	MaxFileSizeMB     int64  `json:"max_file_size_mb"`
+	ForcePathStyle    bool     `json:"force_path_style"`
+	AllowHTTP         bool     `json:"allow_http"`
+	ProxyID           *uint    `json:"proxy_id"`
+	MaxFileSizeMB     int64    `json:"max_file_size_mb"`
+	ProtectedPrefixes []string `json:"protected_prefixes"`
+}
+
+func normalizeProtectedPrefix(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return "", errors.New("invalid protected prefix")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || hasControlChar(trimmed) {
+		return "", errors.New("invalid protected prefix")
+	}
+	p := strings.ReplaceAll(trimmed, "\\", "/")
+	p = strings.TrimLeft(p, "/")
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return "", errors.New("invalid protected prefix")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", errors.New("invalid protected prefix")
+		}
+	}
+	if path.Clean(p) != p {
+		return "", errors.New("invalid protected prefix")
+	}
+	return p + "/", nil
+}
+
+func normalizeProtectedPrefixes(raw []string) ([]string, error) {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		normalized, err := normalizeProtectedPrefix(item)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[normalized]; dup {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
+	}
+	return out, nil
+}
+
+func cloneStrings(values []string) []string {
+	out := make([]string, len(values))
+	copy(out, values)
+	return out
 }
 
 func normalizeProfile(value string) (string, error) {
@@ -79,6 +128,11 @@ func (c *Config) Normalize() error {
 	if c.MaxFileSizeMB < 1 || c.MaxFileSizeMB > 5120 {
 		return errors.New("maximum file size must be 1–5120 MiB")
 	}
+	protectedPrefixes, err := normalizeProtectedPrefixes(c.ProtectedPrefixes)
+	if err != nil {
+		return err
+	}
+	c.ProtectedPrefixes = protectedPrefixes
 	c.Endpoint = strings.TrimRight(c.Endpoint, "/")
 	return nil
 }

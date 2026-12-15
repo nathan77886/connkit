@@ -726,3 +726,330 @@ func TestSiteSyncConcurrentLargeBatch(t *testing.T) {
 		t.Fatalf("unexpected batch result: %+v", final)
 	}
 }
+
+func TestProtectedPrefixNormalizationAndValidation(t *testing.T) {
+	got, err := normalizeProtectedPrefixes([]string{"avatar", "/avatar/", "  avatar/  ", "media\\uploads", "/media/uploads/"})
+	if err != nil {
+		t.Fatalf("normalizeProtectedPrefixes unexpected error: %v", err)
+	}
+	want := []string{"avatar/", "media/uploads/"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	empty, err := normalizeProtectedPrefixes(nil)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("expected empty non-nil slice, got %#v, err=%v", empty, err)
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"/",
+		"///",
+		"\\",
+		".",
+		"./",
+		"./avatar",
+		"..",
+		"../avatar",
+		"avatar/../other",
+		"avatar/./sub",
+		"avatar//sub",
+		"avatar\x00",
+		"avatar\n",
+	}
+	for _, raw := range invalid {
+		if _, err := normalizeProtectedPrefixes([]string{raw}); err == nil {
+			t.Errorf("expected error for invalid protected prefix %q, got nil", raw)
+		}
+	}
+
+	matchCases := map[string]bool{
+		"avatar":           true,
+		"avatar/":          true,
+		"avatar/a.png":     true,
+		"avatar/sub/b.png": true,
+		"avatars/a.png":    false,
+		"avatar_v2/b.png":  false,
+		"index.html":       false,
+		"sub/avatar/a.png": false,
+	}
+	for rel, expected := range matchCases {
+		if actual := isProtectedRelPath(rel, []string{"avatar/"}); actual != expected {
+			t.Errorf("isProtectedRelPath(%q) = %v, want %v", rel, actual, expected)
+		}
+	}
+}
+
+func TestStorageProfileProtectedPrefixesPersistenceAndCredentialPreservation(t *testing.T) {
+	s := testStore(t)
+	service := New(s)
+
+	cfg := testConfig("https://r2.example")
+	cfg.Profile = "wanghu-cocos"
+	cfg.Bucket = "wanghu-cocos"
+	cfg.Prefix = ""
+	cfg.AccessKey = "orig-ak"
+	cfg.SecretKey = "orig-sk"
+	cfg.SessionToken = "orig-token"
+	if err := service.SaveConfig(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, _, err := service.LoadConfig(t.Context(), "wanghu-cocos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ProtectedPrefixes == nil || len(loaded.ProtectedPrefixes) != 0 {
+		t.Fatalf("expected empty non-nil protected_prefixes, got %#v", loaded.ProtectedPrefixes)
+	}
+
+	// Update protected_prefixes without passing credentials -> credentials must be preserved.
+	update := loaded
+	update.AccessKey = ""
+	update.SecretKey = ""
+	update.SessionToken = ""
+	update.ProtectedPrefixes = []string{"avatar", "/avatar/", "user-uploads"}
+	if err := service.SaveConfig(t.Context(), update); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, _, err := service.LoadConfig(t.Context(), "wanghu-cocos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.AccessKey != "orig-ak" || reloaded.SecretKey != "orig-sk" || reloaded.SessionToken != "orig-token" {
+		t.Fatalf("credentials were not preserved: ak=%q sk=%q tok=%q", reloaded.AccessKey, reloaded.SecretKey, reloaded.SessionToken)
+	}
+	if len(reloaded.ProtectedPrefixes) != 2 || reloaded.ProtectedPrefixes[0] != "avatar/" || reloaded.ProtectedPrefixes[1] != "user-uploads/" {
+		t.Fatalf("unexpected protected_prefixes: %#v", reloaded.ProtectedPrefixes)
+	}
+
+	profiles, err := service.ListProfiles(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(profiles) != 1 || profiles[0].Profile != "wanghu-cocos" {
+		t.Fatalf("unexpected profiles: %+v", profiles)
+	}
+	if len(profiles[0].ProtectedPrefixes) != 2 || profiles[0].ProtectedPrefixes[0] != "avatar/" || profiles[0].ProtectedPrefixes[1] != "user-uploads/" {
+		t.Fatalf("unexpected listed protected_prefixes: %#v", profiles[0].ProtectedPrefixes)
+	}
+
+	// Reject invalid protected prefix without overwriting existing config.
+	bad := reloaded
+	bad.AccessKey = ""
+	bad.SecretKey = ""
+	bad.ProtectedPrefixes = []string{"/"}
+	if err := service.SaveConfig(t.Context(), bad); err == nil {
+		t.Fatal("expected error when saving root / as protected prefix")
+	}
+}
+
+func TestSiteSyncProtectedPrefixesPrune(t *testing.T) {
+	mockS3 := newMockS3Server("wanghu-cocos")
+	defer mockS3.close()
+
+	mockS3.seed("avatar/", nil, "")
+	mockS3.seed("avatar/a.png", []byte("png-a"), "")
+	mockS3.seed("avatar/sub/b.png", []byte("png-b"), "")
+	mockS3.seed("avatars/old.png", []byte("sibling-1"), "")
+	mockS3.seed("avatar_v2/old.png", []byte("sibling-2"), "")
+	mockS3.seed("old.js", []byte("stale-js"), "")
+	mockS3.seed("index.html", []byte("<html>old</html>"), "")
+
+	s := testStore(t)
+	service := New(s)
+	service.retryBackoff = 5 * time.Millisecond
+	cfg := testConfig(mockS3.server.URL)
+	cfg.Profile = "wanghu-cocos"
+	cfg.Bucket = "wanghu-cocos"
+	cfg.Prefix = ""
+	cfg.ProtectedPrefixes = []string{"avatar/"}
+	if err := service.SaveConfig(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	zipData := buildZipBytes(t, map[string]string{
+		"index.html": "<html>new</html>",
+	})
+
+	actor := Actor{Admin: true}
+	task, err := service.StartSiteSync(t.Context(), actor, SiteSyncOptions{
+		Profile:   "wanghu-cocos",
+		Prune:     true,
+		StripRoot: false,
+	}, bytes.NewReader(zipData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := waitSiteSync(t, service, actor, task.TaskID)
+	if final.Status != "succeeded" {
+		t.Fatalf("expected succeeded, got %+v", final)
+	}
+	if final.UploadedFiles != 1 || final.DeletedFiles != 3 || final.ProtectedPrunedSkipped != 3 || final.ProtectedSkippedFiles != 0 {
+		t.Fatalf("unexpected stats: %+v", final)
+	}
+	if len(final.ProtectedPrefixes) != 1 || final.ProtectedPrefixes[0] != "avatar/" {
+		t.Fatalf("unexpected protected_prefixes on task: %+v", final.ProtectedPrefixes)
+	}
+
+	mockS3.mu.Lock()
+	defer mockS3.mu.Unlock()
+	for _, keep := range []string{"avatar/", "avatar/a.png", "avatar/sub/b.png", "index.html"} {
+		if _, ok := mockS3.objects[keep]; !ok {
+			t.Errorf("expected key %q to remain in bucket", keep)
+		}
+	}
+	if string(mockS3.objects["index.html"].Body) != "<html>new</html>" {
+		t.Errorf("index.html was not updated: %q", string(mockS3.objects["index.html"].Body))
+	}
+	for _, gone := range []string{"avatars/old.png", "avatar_v2/old.png", "old.js"} {
+		if _, ok := mockS3.objects[gone]; ok {
+			t.Errorf("expected key %q to be pruned", gone)
+		}
+	}
+}
+
+func TestSiteSyncProtectedPrefixesUploadSkip(t *testing.T) {
+	for _, stripRoot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strip_root=%v", stripRoot), func(t *testing.T) {
+			mockS3 := newMockS3Server("wanghu-cocos")
+			defer mockS3.close()
+
+			mockS3.seed("avatar/", nil, "")
+			mockS3.seed("avatar/a.png", []byte("remote-original"), "")
+			mockS3.seed("old.js", []byte("stale"), "")
+
+			s := testStore(t)
+			service := New(s)
+			service.retryBackoff = 5 * time.Millisecond
+			cfg := testConfig(mockS3.server.URL)
+			cfg.Profile = "wanghu-cocos"
+			cfg.Bucket = "wanghu-cocos"
+			cfg.Prefix = ""
+			cfg.ProtectedPrefixes = []string{"avatar"}
+			if err := service.SaveConfig(t.Context(), cfg); err != nil {
+				t.Fatal(err)
+			}
+
+			var zipEntries map[string]string
+			if stripRoot {
+				zipEntries = map[string]string{
+					"web-mobile/index.html":     "<html>new</html>",
+					"web-mobile/avatar/a.png":   "overwrite-attempt",
+					"web-mobile/avatar/new.png": "new-attempt",
+				}
+			} else {
+				zipEntries = map[string]string{
+					"index.html":     "<html>new</html>",
+					"avatar/a.png":   "overwrite-attempt",
+					"avatar/new.png": "new-attempt",
+				}
+			}
+			zipData := buildZipBytes(t, zipEntries)
+
+			actor := Actor{Admin: true}
+			task, err := service.StartSiteSync(t.Context(), actor, SiteSyncOptions{
+				Profile:   "wanghu-cocos",
+				Prune:     true,
+				StripRoot: stripRoot,
+			}, bytes.NewReader(zipData))
+			if err != nil {
+				t.Fatal(err)
+			}
+			final := waitSiteSync(t, service, actor, task.TaskID)
+			if final.Status != "succeeded" {
+				t.Fatalf("expected succeeded, got %+v", final)
+			}
+			if final.TotalFiles != 3 || final.UploadedFiles != 1 || final.ProtectedSkippedFiles != 2 || final.SkippedFiles != 2 || final.ProtectedPrunedSkipped != 2 || final.DeletedFiles != 1 {
+				t.Fatalf("unexpected stats: %+v", final)
+			}
+
+			mockS3.mu.Lock()
+			defer mockS3.mu.Unlock()
+			if obj, ok := mockS3.objects["avatar/a.png"]; !ok || string(obj.Body) != "remote-original" {
+				t.Errorf("avatar/a.png was altered or deleted: exists=%v body=%q", ok, string(obj.Body))
+			}
+			if _, ok := mockS3.objects["avatar/"]; !ok {
+				t.Errorf("avatar/ directory placeholder was deleted")
+			}
+			if _, ok := mockS3.objects["avatar/new.png"]; ok {
+				t.Errorf("avatar/new.png should not have been uploaded")
+			}
+			if _, ok := mockS3.objects["old.js"]; ok {
+				t.Errorf("old.js should have been pruned")
+			}
+			if obj, ok := mockS3.objects["index.html"]; !ok || string(obj.Body) != "<html>new</html>" {
+				t.Errorf("index.html not synced properly: exists=%v body=%q", ok, string(obj.Body))
+			}
+		})
+	}
+}
+
+func TestSiteSyncProtectedPrefixesWithNonEmptyProfilePrefix(t *testing.T) {
+	mockS3 := newMockS3Server("prefixed-bucket")
+	defer mockS3.close()
+
+	mockS3.seed("site/avatar/", nil, "")
+	mockS3.seed("site/avatar/a.png", []byte("orig-a"), "")
+	mockS3.seed("site/avatar/sub/b.png", []byte("orig-b"), "")
+	mockS3.seed("site/avatars/old.png", []byte("sibling"), "")
+	mockS3.seed("site/old.js", []byte("stale"), "")
+
+	s := testStore(t)
+	service := New(s)
+	service.retryBackoff = 5 * time.Millisecond
+	cfg := testConfig(mockS3.server.URL)
+	cfg.Profile = "prefixed"
+	cfg.Bucket = "prefixed-bucket"
+	cfg.Prefix = "site"
+	cfg.ProtectedPrefixes = []string{"/avatar/"}
+	if err := service.SaveConfig(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	zipData := buildZipBytes(t, map[string]string{
+		"index.html":   "<html>site</html>",
+		"avatar/a.png": "should-not-overwrite",
+	})
+
+	actor := Actor{Admin: true}
+	task, err := service.StartSiteSync(t.Context(), actor, SiteSyncOptions{
+		Profile:   "prefixed",
+		Prune:     true,
+		StripRoot: false,
+	}, bytes.NewReader(zipData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := waitSiteSync(t, service, actor, task.TaskID)
+	if final.Status != "succeeded" {
+		t.Fatalf("expected succeeded, got %+v", final)
+	}
+	if final.UploadedFiles != 1 || final.ProtectedSkippedFiles != 1 || final.ProtectedPrunedSkipped != 3 || final.DeletedFiles != 2 {
+		t.Fatalf("unexpected stats: %+v", final)
+	}
+
+	mockS3.mu.Lock()
+	defer mockS3.mu.Unlock()
+	if obj, ok := mockS3.objects["site/avatar/a.png"]; !ok || string(obj.Body) != "orig-a" {
+		t.Errorf("site/avatar/a.png was altered or deleted: exists=%v body=%q", ok, string(obj.Body))
+	}
+	if _, ok := mockS3.objects["site/avatar/"]; !ok {
+		t.Errorf("site/avatar/ was deleted")
+	}
+	if _, ok := mockS3.objects["site/avatar/sub/b.png"]; !ok {
+		t.Errorf("site/avatar/sub/b.png was deleted")
+	}
+	if _, ok := mockS3.objects["site/avatars/old.png"]; ok {
+		t.Errorf("site/avatars/old.png should have been pruned")
+	}
+	if _, ok := mockS3.objects["site/old.js"]; ok {
+		t.Errorf("site/old.js should have been pruned")
+	}
+	if obj, ok := mockS3.objects["site/index.html"]; !ok || string(obj.Body) != "<html>site</html>" {
+		t.Errorf("site/index.html not synced: exists=%v body=%q", ok, string(obj.Body))
+	}
+}

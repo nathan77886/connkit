@@ -102,11 +102,12 @@ type ArchiveUpload struct {
 
 // ProfileInfo exposes storage routing metadata without credentials.
 type ProfileInfo struct {
-	Profile  string `json:"profile"`
-	Enabled  bool   `json:"enabled"`
-	Endpoint string `json:"endpoint"`
-	Bucket   string `json:"bucket"`
-	Prefix   string `json:"prefix"`
+	Profile           string   `json:"profile"`
+	Enabled           bool     `json:"enabled"`
+	Endpoint          string   `json:"endpoint"`
+	Bucket            string   `json:"bucket"`
+	Prefix            string   `json:"prefix"`
+	ProtectedPrefixes []string `json:"protected_prefixes"`
 }
 
 type archiveTask struct {
@@ -334,6 +335,11 @@ func (s *Service) LoadConfig(ctx context.Context, requested ...string) (Config, 
 		return Config{}, "", err
 	}
 	config.Profile = profile
+	if normalized, normErr := normalizeProtectedPrefixes(config.ProtectedPrefixes); normErr == nil {
+		config.ProtectedPrefixes = normalized
+	} else {
+		config.ProtectedPrefixes = []string{}
+	}
 	return config, store.Digest(row.Secret), nil
 }
 
@@ -397,7 +403,18 @@ func (s *Service) ListProfiles(ctx context.Context) ([]ProfileInfo, error) {
 		if err := s.Store.Decrypt(row.Secret, &config); err != nil {
 			return nil, err
 		}
-		out = append(out, ProfileInfo{Profile: profile, Enabled: config.Enabled, Endpoint: config.Endpoint, Bucket: config.Bucket, Prefix: config.Prefix})
+		protectedPrefixes, normErr := normalizeProtectedPrefixes(config.ProtectedPrefixes)
+		if normErr != nil {
+			protectedPrefixes = []string{}
+		}
+		out = append(out, ProfileInfo{
+			Profile:           profile,
+			Enabled:           config.Enabled,
+			Endpoint:          config.Endpoint,
+			Bucket:            config.Bucket,
+			Prefix:            config.Prefix,
+			ProtectedPrefixes: protectedPrefixes,
+		})
 	}
 	return out, nil
 }

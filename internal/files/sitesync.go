@@ -47,25 +47,28 @@ type SiteSyncOptions struct {
 
 // SiteSyncTask describes the state and statistics of an asynchronous static site sync task.
 type SiteSyncTask struct {
-	TaskID        string     `json:"task_id"`
-	Profile       string     `json:"profile"`
-	Bucket        string     `json:"bucket"`
-	Prefix        string     `json:"prefix"`
-	Status        string     `json:"status"`
-	Prune         bool       `json:"prune"`
-	StripRoot     bool       `json:"strip_root"`
-	TotalFiles    int        `json:"total_files"`
-	UploadedFiles int        `json:"uploaded_files"`
-	SkippedFiles  int        `json:"skipped_files"`
-	DeletedFiles  int        `json:"deleted_files"`
-	FailedFiles   int        `json:"failed_files"`
-	TotalBytes    int64      `json:"total_bytes"`
-	UploadedBytes int64      `json:"uploaded_bytes"`
-	SkippedBytes  int64      `json:"skipped_bytes"`
-	StartedAt     time.Time  `json:"started_at"`
-	FinishedAt    *time.Time `json:"finished_at,omitempty"`
-	DurationMs    int64      `json:"duration_ms"`
-	Error         string     `json:"error,omitempty"`
+	TaskID                 string     `json:"task_id"`
+	Profile                string     `json:"profile"`
+	Bucket                 string     `json:"bucket"`
+	Prefix                 string     `json:"prefix"`
+	ProtectedPrefixes      []string   `json:"protected_prefixes"`
+	Status                 string     `json:"status"`
+	Prune                  bool       `json:"prune"`
+	StripRoot              bool       `json:"strip_root"`
+	TotalFiles             int        `json:"total_files"`
+	UploadedFiles          int        `json:"uploaded_files"`
+	SkippedFiles           int        `json:"skipped_files"`
+	ProtectedSkippedFiles  int        `json:"protected_skipped_files"`
+	ProtectedPrunedSkipped int        `json:"protected_pruned_skipped"`
+	DeletedFiles           int        `json:"deleted_files"`
+	FailedFiles            int        `json:"failed_files"`
+	TotalBytes             int64      `json:"total_bytes"`
+	UploadedBytes          int64      `json:"uploaded_bytes"`
+	SkippedBytes           int64      `json:"skipped_bytes"`
+	StartedAt              time.Time  `json:"started_at"`
+	FinishedAt             *time.Time `json:"finished_at,omitempty"`
+	DurationMs             int64      `json:"duration_ms"`
+	Error                  string     `json:"error,omitempty"`
 }
 
 type siteSyncTask struct {
@@ -76,6 +79,7 @@ type siteSyncTask struct {
 
 func (t *siteSyncTask) snapshot() SiteSyncTask {
 	out := t.SiteSyncTask
+	out.ProtectedPrefixes = cloneStrings(t.ProtectedPrefixes)
 	if t.FinishedAt != nil {
 		ts := *t.FinishedAt
 		out.FinishedAt = &ts
@@ -177,19 +181,21 @@ func (s *Service) StartSiteSync(ctx context.Context, actor Actor, opts SiteSyncO
 	}
 
 	prefix := strings.Trim(config.Prefix, "/")
+	protectedPrefixes := cloneStrings(config.ProtectedPrefixes)
 	now := time.Now()
 	task := &siteSyncTask{
 		SiteSyncTask: SiteSyncTask{
-			TaskID:     id,
-			Profile:    config.Profile,
-			Bucket:     config.Bucket,
-			Prefix:     prefix,
-			Status:     "queued",
-			Prune:      opts.Prune,
-			StripRoot:  opts.StripRoot,
-			TotalFiles: len(entries),
-			TotalBytes: totalDeclaredBytes,
-			StartedAt:  now,
+			TaskID:            id,
+			Profile:           config.Profile,
+			Bucket:            config.Bucket,
+			Prefix:            prefix,
+			ProtectedPrefixes: protectedPrefixes,
+			Status:            "queued",
+			Prune:             opts.Prune,
+			StripRoot:         opts.StripRoot,
+			TotalFiles:        len(entries),
+			TotalBytes:        totalDeclaredBytes,
+			StartedAt:         now,
 		},
 		Owner: actor.owner(),
 		Path:  tmpPath,
@@ -359,14 +365,22 @@ func (s *Service) runSiteSync(task *siteSyncTask, config Config) {
 		remoteMap[obj.Key] = obj
 	}
 
+	protectedPrefixes := cloneStrings(task.ProtectedPrefixes)
 	desiredKeys := make(map[string]struct{}, len(entries))
 	var phase1 []siteSyncEntry
 	var phase2Manifest []siteSyncEntry
 	var phase2HTML []siteSyncEntry
 	var skippedFiles int
 	var skippedBytes int64
+	var protectedSkippedFiles int
 
 	for _, entry := range entries {
+		if isProtectedRelPath(entry.RelPath, protectedPrefixes) {
+			protectedSkippedFiles++
+			skippedFiles++
+			skippedBytes += entry.Size
+			continue
+		}
 		desiredKeys[entry.Key] = struct{}{}
 		if remote, exists := remoteMap[entry.Key]; exists && remoteObjectMatches(remote, entry.Size, entry.MD5Hex) {
 			skippedFiles++
@@ -387,6 +401,7 @@ func (s *Service) runSiteSync(task *siteSyncTask, config Config) {
 		v.Status = "syncing"
 		v.SkippedFiles = skippedFiles
 		v.SkippedBytes = skippedBytes
+		v.ProtectedSkippedFiles = protectedSkippedFiles
 	})
 
 	var failedMu sync.Mutex
@@ -483,10 +498,19 @@ func (s *Service) runSiteSync(task *siteSyncTask, config Config) {
 	// Phase 3: prune stale remote objects only when explicitly requested and 0 upload failures.
 	if task.Prune {
 		var toDelete []string
+		var protectedPrunedSkipped int
 		for key := range remoteMap {
-			if _, keep := desiredKeys[key]; !keep {
-				toDelete = append(toDelete, key)
+			if _, keep := desiredKeys[key]; keep {
+				continue
 			}
+			if rel, ok := relativeKeyUnderPrefix(key, prefix); ok && isProtectedRelPath(rel, protectedPrefixes) {
+				protectedPrunedSkipped++
+				continue
+			}
+			toDelete = append(toDelete, key)
+		}
+		if protectedPrunedSkipped > 0 {
+			set(func(v *SiteSyncTask) { v.ProtectedPrunedSkipped = protectedPrunedSkipped })
 		}
 		if len(toDelete) > 0 {
 			set(func(v *SiteSyncTask) { v.Status = "pruning" })
@@ -518,6 +542,35 @@ func formatUploadFailures(count int, samples []string) string {
 		return fmt.Sprintf("%d file(s) failed to upload", count)
 	}
 	return fmt.Sprintf("%d file(s) failed to upload (e.g. %s)", count, strings.Join(samples, ", "))
+}
+
+func relativeKeyUnderPrefix(key, prefix string) (string, bool) {
+	trimmed := strings.Trim(prefix, "/")
+	if trimmed == "" {
+		return strings.TrimPrefix(key, "/"), true
+	}
+	want := trimmed + "/"
+	if !strings.HasPrefix(key, want) {
+		return "", false
+	}
+	return strings.TrimPrefix(key, want), true
+}
+
+func isProtectedRelPath(rel string, protectedPrefixes []string) bool {
+	if len(protectedPrefixes) == 0 {
+		return false
+	}
+	rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
+	for _, p := range protectedPrefixes {
+		base := strings.TrimSuffix(p, "/")
+		if base == "" {
+			continue
+		}
+		if rel == base || rel == p || strings.HasPrefix(rel, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func remoteObjectMatches(remote RemoteObject, size int64, md5Hex string) bool {

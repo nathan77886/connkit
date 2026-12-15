@@ -9,7 +9,15 @@ import { request } from '../../shared/api/request';
 type Connection = { id: number; name: string; type: string; enabled: boolean };
 type Transfer = { id: string; name: string; destination: string; status: string; connection_id: number; size: number };
 type Grant = { file: Transfer; upload: { url: string; method: string; headers: Record<string, string[]> } };
-type StorageProfile = { profile: string; enabled: boolean; endpoint: string; bucket: string; prefix: string };
+type StorageProfile = { profile: string; enabled: boolean; endpoint: string; bucket: string; prefix: string; protected_prefixes?: string[] };
+
+function formatProtectedPrefixes(prefixes?: string[]) {
+ return (prefixes || []).join('\n');
+}
+
+function parseProtectedPrefixes(text?: string) {
+ return (text || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
 
 export function StoragePage() {
  const { t } = useI18n();
@@ -33,14 +41,16 @@ export function StoragePage() {
  async function loadProfile(name: string) {
   const response = await request.get('/storage', { params: { profile: name } });
   setProfile(name); setConfigured(response.data.data.configured);
-  configForm.setFieldsValue(response.data.data.config || { profile: name, enabled: true, region: 'us-east-1', prefix: 'connkit', force_path_style: true, max_file_size_mb: 512 });
+  const cfg = response.data.data.config;
+  configForm.setFieldsValue(cfg ? { ...cfg, protected_prefixes_text: formatProtectedPrefixes(cfg.protected_prefixes) } : { profile: name, enabled: true, region: 'us-east-1', prefix: 'connkit', protected_prefixes_text: '', force_path_style: true, max_file_size_mb: 512 });
  }
  useEffect(() => {
   let cancelled = false;
   void Promise.all([request.get('/storage/profiles'), request.get('/storage'), request.get('/connections'), request.get('/proxies'), request.get('/files')]).then(([profileResponse, storage, targets, routes, history]) => {
    if (cancelled) return;
    setProfiles(profileResponse.data.data); setConfigured(storage.data.data.configured);
-   configForm.setFieldsValue(storage.data.data.config || { enabled: true, region: 'us-east-1', prefix: 'connkit', force_path_style: true, max_file_size_mb: 512 });
+   const cfg = storage.data.data.config;
+   configForm.setFieldsValue(cfg ? { ...cfg, protected_prefixes_text: formatProtectedPrefixes(cfg.protected_prefixes) } : { enabled: true, region: 'us-east-1', prefix: 'connkit', protected_prefixes_text: '', force_path_style: true, max_file_size_mb: 512 });
    setConnections(targets.data.data.filter((target: Connection) => target.type === 'ssh' && target.enabled));
    setProxies(routes.data.data); setTransfers(history.data.data);
   }).catch((error: Error) => { if (!cancelled) Message.error(errorMessage(error)); });
@@ -48,7 +58,16 @@ export function StoragePage() {
  }, [configForm]);
  async function save() {
   const values = await configForm.validate(); setSaving(true);
-  try { await request.put('/storage', { ...values, profile, prefix: values.prefix ?? '', proxy_id: values.proxy_id || null }); setConfigured(true); configForm.setFieldsValue({ access_key: '', secret_key: '', session_token: '', clear_session_token: false }); const listed = await request.get('/storage/profiles'); setProfiles(listed.data.data); Message.success(t('Cloud storage configuration saved')); }
+  try {
+   const { protected_prefixes_text, ...rest } = values;
+   await request.put('/storage', { ...rest, profile, prefix: values.prefix ?? '', protected_prefixes: parseProtectedPrefixes(protected_prefixes_text), proxy_id: values.proxy_id || null });
+   setConfigured(true);
+   const [reloaded, listed] = await Promise.all([request.get('/storage', { params: { profile } }), request.get('/storage/profiles')]);
+   const cfg = reloaded.data.data.config;
+   configForm.setFieldsValue({ ...(cfg || {}), protected_prefixes_text: formatProtectedPrefixes(cfg?.protected_prefixes), access_key: '', secret_key: '', session_token: '', clear_session_token: false });
+   setProfiles(listed.data.data);
+   Message.success(t('Cloud storage configuration saved'));
+  }
   catch (error) { Message.error(errorMessage(error)); }
   finally { setSaving(false); }
  }
@@ -93,6 +112,7 @@ export function StoragePage() {
     <Form.Item field="region" label={t('Region')} rules={[{ required: true }]}><Input placeholder="us-east-1" /></Form.Item>
     <Form.Item field="bucket" label={t('Bucket')} rules={[{ required: true }]}><Input /></Form.Item>
     <Form.Item field="prefix" label={t('Object prefix')} extra={t('Leave blank to sync to the bucket root.')}><Input placeholder={t('Optional, e.g. connkit')} /></Form.Item>
+    <Form.Item field="protected_prefixes_text" label={t('Protected prefixes')} extra={t('One directory prefix per line, e.g. avatar/. Matching paths are never overwritten or pruned during site-sync.')}><Input.TextArea rows={3} placeholder="avatar/" /></Form.Item>
     <Form.Item field="access_key" label={t('Access key')}><Input.Password autoComplete="new-password" placeholder={configured ? t('Leave blank to preserve') : ''} /></Form.Item>
     <Form.Item field="secret_key" label={t('Secret key')}><Input.Password autoComplete="new-password" placeholder={configured ? t('Leave blank to preserve') : ''} /></Form.Item>
     <Form.Item field="session_token" label={t('Session token (optional)')}><Input.Password autoComplete="new-password" /></Form.Item>

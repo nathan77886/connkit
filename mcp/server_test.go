@@ -234,10 +234,11 @@ func TestSiteSyncHTTPRoutesAndMCPTool(t *testing.T) {
 		Bucket:         "wanghu-cocos",
 		AccessKey:      "r2-access-secret",
 		SecretKey:      "r2-secret-value",
-		Prefix:         "",
-		ForcePathStyle: true,
-		AllowHTTP:      true,
-		MaxFileSizeMB:  512,
+		Prefix:            "",
+		ForcePathStyle:    true,
+		AllowHTTP:         true,
+		MaxFileSizeMB:     512,
+		ProtectedPrefixes: []string{"avatar"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -347,8 +348,20 @@ func TestSiteSyncHTTPRoutesAndMCPTool(t *testing.T) {
 	mcpReq.Header.Set("MCP-Protocol-Version", "2025-11-25")
 	mcpW := httptest.NewRecorder()
 	authHandler.ServeHTTP(mcpW, mcpReq)
-	if mcpW.Code != http.StatusOK || !strings.Contains(mcpW.Body.String(), `"status":"succeeded"`) || strings.Contains(mcpW.Body.String(), "r2-secret-value") {
+	if mcpW.Code != http.StatusOK || !strings.Contains(mcpW.Body.String(), `"status":"succeeded"`) || !strings.Contains(mcpW.Body.String(), `"protected_prefixes":["avatar/"]`) || strings.Contains(mcpW.Body.String(), "r2-secret-value") {
 		t.Fatalf("unexpected files_site_sync_status response: %d %s", mcpW.Code, mcpW.Body.String())
+	}
+
+	// Query via MCP tool files_storage_profiles and verify protected_prefixes is exposed without secrets.
+	profReq := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"files_storage_profiles","arguments":{}}}`))
+	profReq.Header.Set("Authorization", "Bearer "+token1)
+	profReq.Header.Set("Content-Type", "application/json")
+	profReq.Header.Set("Accept", "application/json, text/event-stream")
+	profReq.Header.Set("MCP-Protocol-Version", "2025-11-25")
+	profW := httptest.NewRecorder()
+	authHandler.ServeHTTP(profW, profReq)
+	if profW.Code != http.StatusOK || !strings.Contains(profW.Body.String(), `"protected_prefixes":["avatar/"]`) || strings.Contains(profW.Body.String(), "r2-secret-value") {
+		t.Fatalf("unexpected files_storage_profiles response: %d %s", profW.Code, profW.Body.String())
 	}
 
 	// 2. Anonymous listener (8082) with CIDR restriction and allowed call.

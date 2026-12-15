@@ -24,6 +24,7 @@ ConnKit uses the official AWS SDK for Go v2 with an explicit endpoint and creden
 - **Access key / Secret key:** Explicit storage credentials, encrypted in the local configuration database. GET configuration responses return neither value.
 - **Session token:** Optional temporary AWS credentials. Blank credential fields preserve existing values; use **Clear saved session token** to remove an old token.
 - **Object prefix:** Optional key prefix under the bucket (leave empty to sync to the bucket root). Single-file transfers receive a random object ID under the configured prefix (or at the bucket root when empty).
+- **Protected prefixes:** Optional list of directory prefixes relative to the profile's `prefix` (normalized to trailing `/`, e.g. `avatar/`). During `site-sync`, matching remote objects (including directory placeholders and all nested descendants) are never pruned and matching archive entries are skipped without overwriting remote objects. Sibling paths with a similar prefix (such as `avatars/` or `avatar_v2/`) are not matched. Empty prefixes, `.`, `..`, traversal segments, and bucket root `/` are rejected.
 - **Path-style addressing:** Enable for providers that require it.
 - **Allow HTTP:** An explicit opt-in for trusted HTTP endpoints; otherwise HTTPS is required. Certificate verification remains enabled for HTTPS.
 - **Storage proxy:** Optional proxy for ConnKit's S3 metadata and cleanup requests.
@@ -113,7 +114,7 @@ Input: `{"id":"<file.id>"}`. Removes the staged cloud object, leaving the target
 
 ### `files_storage_profiles`
 
-Input: `{}`. Lists configured S3/R2 storage profiles (`profile`, `enabled`, `endpoint`, `bucket`, `prefix`) without exposing credentials.
+Input: `{}`. Lists configured S3/R2 storage profiles (`profile`, `enabled`, `endpoint`, `bucket`, `prefix`, `protected_prefixes`) without exposing credentials.
 
 ### `files_site_sync_status`
 
@@ -143,12 +144,15 @@ Response: `202 Accepted` with task JSON:
   "profile": "wanghu-cocos",
   "bucket": "wanghu-cocos",
   "prefix": "",
+  "protected_prefixes": ["avatar/"],
   "status": "queued",
   "prune": true,
   "strip_root": true,
   "total_files": 9808,
   "uploaded_files": 0,
   "skipped_files": 0,
+  "protected_skipped_files": 0,
+  "protected_pruned_skipped": 0,
   "deleted_files": 0,
   "failed_files": 0,
   "total_bytes": 302000000,
@@ -165,6 +169,7 @@ Returns `200 OK` with the latest task status (`queued`, `scanning`, `syncing`, `
 
 ### Sync behavior
 
+- **Protected prefixes:** Archive entries whose post-`strip_root` relative path matches a profile's `protected_prefixes` are skipped during upload (`protected_skipped_files`, also counted in `skipped_files`) and never overwrite remote objects. During `prune=true`, stale remote objects matching `protected_prefixes` (including directory placeholder objects such as `avatar/` and all nested keys `avatar/*`) are skipped (`protected_pruned_skipped`) and never deleted.
 - **Incremental diff:** Lists existing objects under the profile prefix with paginated `ListObjectsV2`, computes local MD5 + size while streaming from the ZIP, and skips objects whose remote `Size` and single-part `ETag` (unquoted, without `-`) match.
 - **Two-phase publishing:** Uploads regular static assets first with a bounded worker pool (16 workers) and exponential-backoff retries (up to 3 retries on HTTP 408/429/5xx and transient network errors). Entry/manifest files (`settings.json`, `application.js`, `manifest.json`, `version.json`, `import-map.json`, `sw.js`, etc.) and finally `*.html` are uploaded only after all assets succeed.
 - **Headers:** Sets explicit `Content-Type` for web and Cocos Creator asset extensions (`.html`, `.js`, `.mjs`, `.css`, `.json`, `.wasm`, images, audio/video, fonts, `.bin`, `.cconb`, `.astc`, `.pkm`, `.ktx`, `.atlas`, `.plist`, `.fnt`, `.map`, etc.) and `Cache-Control`:

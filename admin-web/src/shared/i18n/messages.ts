@@ -75,6 +75,8 @@ export const zhCN = {
  'S3 endpoint': 'S3 服务地址', 'Region': '区域', 'Bucket': '存储桶', 'Object prefix': '对象前缀',
  'Leave blank to sync to the bucket root.': '留空表示同步到存储桶根目录。',
  'Optional, e.g. connkit': '可选，例如 connkit',
+ 'Protected prefixes': '受保护目录前缀',
+ 'One directory prefix per line, e.g. avatar/. Matching paths are never overwritten or pruned during site-sync.': '每行一个目录前缀，例如 avatar/。site-sync 时命中路径不会被覆盖或清理。',
  'Access key': '访问密钥（Access Key）', 'Secret key': '密钥（Secret Key）',
  'Leave blank to preserve': '留空保留已有值', 'Session token (optional)': '会话令牌（可选）',
  'Clear saved session token': '清除已保存的会话令牌',
