@@ -423,8 +423,9 @@ func (s *Service) Prepare(ctx context.Context, actor Actor, in PrepareInput) (Pr
 	if _, err := s.target(ctx, actor, in.ConnectionID); err != nil {
 		return Prepared{}, err
 	}
+	dest, ok := normalizeDestination(in.Destination)
 	hash, err := hex.DecodeString(in.SHA256)
-	if err != nil || len(hash) != 32 || in.Size <= 0 || in.Name == "" || in.Name == "." || in.Name == ".." || strings.Contains(in.Name, "/") || path.Base(in.Name) != in.Name || strings.ContainsAny(in.Name, "\\\r\n\x00") || len(in.Name) > 255 || !validDestination(in.Destination) || len(in.Destination) > 4096 || strings.ContainsAny(in.Destination, "\r\n\x00") {
+	if err != nil || len(hash) != 32 || in.Size <= 0 || in.Name == "" || in.Name == "." || in.Name == ".." || strings.Contains(in.Name, "/") || path.Base(in.Name) != in.Name || strings.ContainsAny(in.Name, "\\\r\n\x00") || len(in.Name) > 255 || !ok {
 		return Prepared{}, errors.New("valid name, positive size, SHA-256 and absolute destination required")
 	}
 	config, revision, err := s.LoadConfig(ctx, in.StorageProfile)
@@ -441,7 +442,7 @@ func (s *Service) Prepare(ctx context.Context, actor Actor, in PrepareInput) (Pr
 	if err != nil {
 		return Prepared{}, err
 	}
-	file := store.File{ID: id, Owner: actor.owner(), ConnectionID: in.ConnectionID, StorageProfile: config.Profile, Destination: in.Destination, Name: in.Name, Size: in.Size, SHA256: strings.ToLower(in.SHA256), ObjectKey: joinObjectKey(config.Prefix, id, in.Name), ConfigDigest: revision, Status: "prepared", ExpiresAt: time.Now().Add(24 * time.Hour)}
+	file := store.File{ID: id, Owner: actor.owner(), ConnectionID: in.ConnectionID, StorageProfile: config.Profile, Destination: dest, Name: in.Name, Size: in.Size, SHA256: strings.ToLower(in.SHA256), ObjectKey: joinObjectKey(config.Prefix, id, in.Name), ConfigDigest: revision, Status: "prepared", ExpiresAt: time.Now().Add(24 * time.Hour)}
 	cloud, err := s.cloud(ctx, s.Store, config)
 	if err != nil {
 		return Prepared{}, err
@@ -592,24 +593,29 @@ func deliverSSH(ctx context.Context, s *store.Store, target store.Connection, fi
 		return errors.New("cannot open target session")
 	}
 	defer session.Close()
-	script, err := downloadScript(file, signed)
-	if err != nil {
-		return err
-	}
-	session.Stdin = strings.NewReader(script)
 	session.Stdout = io.Discard
 	session.Stderr = io.Discard
-	command := "sh -s"
-	if windowsDestination(file.Destination) {
+	isWindows := windowsDestination(file.Destination)
+	var command string
+	if isWindows {
 		command, err = windowsDownloadCommand(file, signed)
 		if err != nil {
 			return err
 		}
-		session.Stdin = nil
+	} else {
+		script, err := downloadScript(file, signed)
+		if err != nil {
+			return err
+		}
+		session.Stdin = strings.NewReader(script)
+		command = "sh -s"
 	}
 	if err = session.Run(command); err != nil {
 		var exitErr *ssh.ExitError
 		if errors.As(err, &exitErr) {
+			if isWindows {
+				return windowsDeliveryError(exitErr.ExitStatus())
+			}
 			return fmt.Errorf("remote download failed with exit code %d", exitErr.ExitStatus())
 		}
 		return errors.New("remote download failed")
@@ -651,43 +657,173 @@ func (s *Service) List(ctx context.Context, actor Actor) ([]store.File, error) {
 	return out, err
 }
 
-// Windows destinations use an explicit drive and forward slashes; UNC/device paths are rejected.
-func windowsDestination(value string) bool {
-	return len(value) > 3 && ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z')) && value[1:3] == ":/"
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
-func validDestination(value string) bool {
-	if strings.Contains(value, "\\") {
-		return false
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isWindowsReservedName(segment string) bool {
+	base := segment
+	if idx := strings.IndexByte(base, '.'); idx >= 0 {
+		base = base[:idx]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
+// windowsDestination reports whether value is an explicit Windows drive path
+// (D:\..., D:/..., or /D:/...); UNC/device paths are rejected.
+func windowsDestination(value string) bool {
+	if len(value) >= 4 && value[0] == '/' && isASCIIAlpha(value[1]) && value[2] == ':' && value[3] == '/' {
+		return true
+	}
+	return len(value) >= 3 && isASCIIAlpha(value[0]) && value[1] == ':' && (value[2] == '\\' || value[2] == '/')
+}
+
+// normalizeDestination validates and normalizes POSIX and Windows absolute file destinations.
+// POSIX paths are kept as-is; Windows drive paths are normalized to D:\dir\file form.
+func normalizeDestination(value string) (string, bool) {
+	if value == "" || len(value) > 4096 || hasControlChar(value) {
+		return "", false
 	}
 	if windowsDestination(value) {
-		return path.Clean(value) == value && !strings.Contains(value[2:], ":")
+		raw := value
+		if raw[0] == '/' {
+			raw = raw[1:]
+		}
+		if len(raw) <= 3 {
+			return "", false
+		}
+		drive := strings.ToUpper(raw[:1])
+		rest := raw[3:]
+		segments := strings.Split(strings.ReplaceAll(rest, "\\", "/"), "/")
+		if len(segments) == 0 {
+			return "", false
+		}
+		for _, seg := range segments {
+			if seg == "" || seg == "." || seg == ".." {
+				return "", false
+			}
+			if strings.ContainsAny(seg, "<>:\"|?*") {
+				return "", false
+			}
+			if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
+				return "", false
+			}
+			if isWindowsReservedName(seg) {
+				return "", false
+			}
+		}
+		return drive + `:\` + strings.Join(segments, `\`), true
 	}
-	return path.IsAbs(value) && path.Clean(value) == value && value != "/"
+	if strings.Contains(value, "\\") {
+		return "", false
+	}
+	if !path.IsAbs(value) || path.Clean(value) != value || value == "/" {
+		return "", false
+	}
+	return value, true
 }
+
+func validDestination(value string) bool {
+	_, ok := normalizeDestination(value)
+	return ok
+}
+
+func windowsDeliveryError(code int) error {
+	switch code {
+	case 21:
+		return errors.New("destination already exists")
+	case 22:
+		return errors.New("destination directory does not exist")
+	case 23:
+		return errors.New("remote download failed")
+	case 24:
+		return errors.New("remote file size mismatch")
+	case 25:
+		return errors.New("remote file SHA-256 mismatch")
+	case 26:
+		return errors.New("remote atomic commit failed")
+	default:
+		return fmt.Errorf("remote download failed with exit code %d", code)
+	}
+}
+
 func psQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
 func windowsDownloadCommand(file store.File, signed string) (string, error) {
+	dest, ok := normalizeDestination(file.Destination)
 	u, err := url.Parse(signed)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || !windowsDestination(file.Destination) || !validDestination(file.Destination) {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || !ok || !windowsDestination(dest) {
 		return "", errors.New("invalid windows destination or storage URL")
 	}
 	script := fmt.Sprintf(`$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
 $dest=%s
 $dir=[IO.Path]::GetDirectoryName($dest)
-$tmp=Join-Path $dir ('.connkit-'+[Guid]::NewGuid().ToString('N'))
+$tmp=[IO.Path]::Combine($dir,'.connkit-'+[Guid]::NewGuid().ToString('N'))
 $phase=1
 try {
- if([IO.File]::Exists($dest) -or [IO.Directory]::Exists($dest)){throw 'destination already exists'}
- [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
- $phase=2
- Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 240 -Uri %s -OutFile $tmp
- $phase=3
- if((Get-Item -LiteralPath $tmp).Length -ne %d){throw 'size mismatch'}
- $phase=4
- if((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ine %s){throw 'sha256 mismatch'}
- $phase=5
- [IO.File]::Move($tmp,$dest)
-} catch { exit (20+$phase) } finally { if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)} }
-exit 0`, psQuote(file.Destination), psQuote(signed), file.Size, psQuote(file.SHA256))
+if([IO.File]::Exists($dest) -or [IO.Directory]::Exists($dest)){exit 21}
+$phase=2
+if(-not [IO.Directory]::Exists($dir)){exit 22}
+$phase=3
+$proto=[Net.SecurityProtocolType]::Tls12
+if([Enum]::IsDefined([Net.SecurityProtocolType],12288)){$proto=$proto -bor [Net.SecurityProtocolType]12288}
+[Net.ServicePointManager]::SecurityProtocol=$proto
+$req=[Net.HttpWebRequest]::Create(%s)
+$req.Method='GET'
+$req.AllowAutoRedirect=$false
+$req.Timeout=240000
+$req.ReadWriteTimeout=240000
+$resp=$null;$rs=$null;$os=$null
+try {
+$resp=$req.GetResponse()
+$code=[int]$resp.StatusCode
+if($code -lt 200 -or $code -ge 300){throw 'bad status'}
+$rs=$resp.GetResponseStream()
+$os=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+$rs.CopyTo($os)
+} finally {
+if($os){$os.Dispose()}
+if($rs){$rs.Dispose()}
+if($resp){$resp.Dispose()}
+}
+$phase=4
+if((New-Object IO.FileInfo $tmp).Length -ne %d){exit 24}
+$phase=5
+$sha=[Security.Cryptography.SHA256]::Create()
+$is=[IO.File]::OpenRead($tmp)
+try {
+$actual=[BitConverter]::ToString($sha.ComputeHash($is)).Replace('-','')
+} finally {
+$is.Dispose()
+$sha.Dispose()
+}
+if(-not [String]::Equals($actual,%s,[StringComparison]::OrdinalIgnoreCase)){exit 25}
+$phase=6
+try {
+[IO.File]::Move($tmp,$dest)
+} catch {
+if([IO.File]::Exists($dest) -or [IO.Directory]::Exists($dest)){exit 21}
+throw
+}
+} catch {exit (20+$phase)} finally {
+if($tmp -and [IO.File]::Exists($tmp)){try{[IO.File]::Delete($tmp)}catch{}}
+}
+exit 0`, psQuote(dest), psQuote(signed), file.Size, psQuote(file.SHA256))
 	units := utf16.Encode([]rune(script))
 	raw := make([]byte, len(units)*2)
 	for i, v := range units {
