@@ -70,10 +70,11 @@ type Session struct {
 	ExpiresAt time.Time `gorm:"index"`
 }
 
-// Store wraps the local configuration database.
+// Store wraps the local configuration database or stateless R2 backend.
 type Store struct {
 	DB   *gorm.DB
 	seal cipher.AEAD
+	r2   *r2Backend
 }
 
 // Open initializes a SQLite configuration store (kept for embedded use).
@@ -84,6 +85,13 @@ func Open(path, masterKey string, migrate bool) (*Store, error) {
 // OpenDatabase opens only ConnKit's own configuration store. Admin owns migrations;
 // MCP requires an initialized schema and never creates tables.
 func OpenDatabase(driver, source, masterKey string, migrate bool) (*Store, error) {
+	if driver == "r2" {
+		cfg, err := R2ConfigFromEnv()
+		if err != nil {
+			return nil, err
+		}
+		return OpenR2(cfg, masterKey)
+	}
 	raw, err := base64.StdEncoding.DecodeString(masterKey)
 	if err != nil || len(raw) != 32 {
 		return nil, errors.New("CONNKIT_MASTER_KEY must be a base64-encoded 32-byte key")
@@ -125,7 +133,7 @@ func OpenDatabase(driver, source, masterKey string, migrate bool) (*Store, error
 		pgDB = stdlib.OpenDB(*cfg)
 		dialect = postgres.New(postgres.Config{Conn: pgDB})
 	default:
-		return nil, errors.New("CONNKIT_DB_DRIVER must be sqlite or postgres")
+		return nil, errors.New("CONNKIT_DB_DRIVER must be sqlite, postgres, or r2")
 	}
 	db, err := gorm.Open(dialect, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent), DisableAutomaticPing: true})
 	if err != nil {
@@ -183,6 +191,9 @@ func OpenDatabase(driver, source, masterKey string, migrate bool) (*Store, error
 
 // Close releases the database pool.
 func (s *Store) Close() error {
+	if s.r2 != nil || s.DB == nil {
+		return nil
+	}
 	db, err := s.DB.DB()
 	if err != nil {
 		return err
@@ -220,6 +231,39 @@ func Digest(token string) string {
 
 // AuthorizedConnections revalidates key revocation and expiry on every call.
 func (s *Store) AuthorizedConnections(ctx context.Context, token string, anonymous bool) ([]Connection, error) {
+	if s.r2 != nil {
+		snap, err := s.r2.ensureFresh(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if anonymous {
+			out := make([]Connection, 0)
+			for _, c := range snap.connsOrdered {
+				if c.Enabled && c.AllowAnonymous {
+					out = append(out, c)
+				}
+			}
+			return out, nil
+		}
+		key, ok := snap.keysByDigest[Digest(token)]
+		if !ok || !key.Enabled || (key.ExpiresAt != nil && !key.ExpiresAt.After(s.r2.now())) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		if len(key.ConnectionIDs) == 0 {
+			return []Connection{}, nil
+		}
+		allowed := make(map[uint]bool, len(key.ConnectionIDs))
+		for _, id := range key.ConnectionIDs {
+			allowed[id] = true
+		}
+		out := make([]Connection, 0, len(key.ConnectionIDs))
+		for _, c := range snap.connsOrdered {
+			if c.Enabled && allowed[c.ID] {
+				out = append(out, c)
+			}
+		}
+		return out, nil
+	}
 	q := s.DB.WithContext(ctx).Where("enabled = ?", true)
 	if anonymous {
 		q = q.Where("allow_anonymous = ?", true)

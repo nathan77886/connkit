@@ -430,8 +430,8 @@ func (m *DesktopManager) routeRevision(ctx context.Context, c store.Connection) 
 			return "invalid"
 		}
 		seen[*id] = true
-		var p store.Proxy
-		if m.service.Store.DB.WithContext(ctx).First(&p, *id).Error != nil {
+		p, err := m.service.Store.ProxyByID(ctx, *id)
+		if err != nil {
 			return "unavailable"
 		}
 		fmt.Fprintf(h, "%d:%s:%s:%s;", p.ID, p.Type, p.Secret, p.UpdatedAt.UTC().Format(time.RFC3339Nano))

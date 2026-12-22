@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // CallRetention is the maximum age of retained call metadata.
@@ -27,6 +26,19 @@ type Call struct {
 
 // DeleteExpiredCalls removes call metadata older than the retention window.
 func (s *Store) DeleteExpiredCalls(ctx context.Context, now time.Time) (int64, error) {
+	if s.r2 != nil {
+		cutoff := now.Add(-CallRetention)
+		s.r2.mu.Lock()
+		var deleted int64
+		for id, c := range s.r2.calls {
+			if c.CreatedAt.Before(cutoff) {
+				delete(s.r2.calls, id)
+				deleted++
+			}
+		}
+		s.r2.mu.Unlock()
+		return deleted, nil
+	}
 	result := s.DB.WithContext(ctx).Where("created_at < ?", now.Add(-CallRetention)).Delete(&Call{})
 	return result.RowsAffected, result.Error
 }
@@ -37,8 +49,7 @@ type AccessPolicy struct {
 }
 
 func (s *Store) AccessPolicy(ctx context.Context) (AccessPolicy, error) {
-	var row Setting
-	err := s.DB.WithContext(ctx).First(&row, "name = ?", "access").Error
+	row, err := s.GetSetting(ctx, "access")
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return AccessPolicy{}, nil
 	}
@@ -67,5 +78,5 @@ func (s *Store) SaveAccessPolicy(ctx context.Context, p AccessPolicy) error {
 	if err != nil {
 		return err
 	}
-	return s.DB.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "name"}}, DoUpdates: clause.AssignmentColumns([]string{"secret", "updated_at"})}).Create(&Setting{Name: "access", Secret: secret, UpdatedAt: time.Now()}).Error
+	return s.UpsertSetting(ctx, "access", secret)
 }

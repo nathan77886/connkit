@@ -20,8 +20,12 @@ import (
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--healthcheck" {
+		addr := config.Env("CONNKIT_MCP_ADDR", ":8081")
+		if strings.HasPrefix(addr, ":") {
+			addr = "127.0.0.1" + addr
+		}
 		client := &http.Client{Timeout: 2 * time.Second}
-		r, e := client.Get("http://127.0.0.1:8081/healthz")
+		r, e := client.Get("http://" + addr + "/healthz")
 		if e != nil {
 			os.Exit(1)
 		}

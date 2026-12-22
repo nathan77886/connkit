@@ -123,9 +123,9 @@ func (s *Service) client(db *store.Store, c store.Connection) (*http.Client, fun
 }
 
 func (s *Service) connection(ctx context.Context, id uint) (store.Connection, error) {
-	var c store.Connection
-	if err := s.Store.DB.WithContext(ctx).Where("id = ? AND type = ? AND enabled = ?", id, "cloudflare_mcp", true).First(&c).Error; err != nil {
-		return c, errors.New("enabled Cloudflare MCP connection required")
+	c, err := s.Store.ConnectionByID(ctx, id)
+	if err != nil || c.Type != "cloudflare_mcp" {
+		return store.Connection{}, errors.New("enabled Cloudflare MCP connection required")
 	}
 	return c, nil
 }
@@ -334,8 +334,7 @@ func (s *Service) Status(ctx context.Context, id uint) (Status, error) {
 	if _, err := s.connection(ctx, id); err != nil {
 		return Status{}, err
 	}
-	var row store.Setting
-	err := s.Store.DB.WithContext(ctx).First(&row, "name = ?", name("auth", id)).Error
+	row, err := s.Store.GetSetting(ctx, name("auth", id))
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return Status{}, nil
 	}
@@ -355,10 +354,52 @@ func (s *Service) Status(ctx context.Context, id uint) (Status, error) {
 // Disconnect removes local credentials and pending authorization. It does not
 // pretend to revoke grants at Cloudflare; those can be revoked in its dashboard.
 func (s *Service) Disconnect(ctx context.Context, id uint) error {
-	return s.Store.DB.WithContext(ctx).Where("name IN ?", []string{name("auth", id), name("pending", id)}).Delete(&store.Setting{}).Error
+	return s.Store.DeleteSettings(ctx, name("auth", id), name("pending", id))
 }
 
 func (s *Service) accessToken(ctx context.Context, c store.Connection) (string, error) {
+	if s.Store.IsR2() {
+		var access string
+		err := s.Store.WithR2OAuthLock(func() error {
+			row, err := s.Store.GetSetting(ctx, name("auth", c.ID))
+			if err != nil {
+				return errors.New("cloudflare login required")
+			}
+			var v credentials
+			if err := s.Store.Decrypt(row.Secret, &v); err != nil {
+				return err
+			}
+			if v.Token == nil {
+				return errors.New("cloudflare login required")
+			}
+			if !v.Token.Valid() {
+				if v.Token.RefreshToken == "" {
+					return errors.New("cloudflare authorization expired; login again")
+				}
+				client, closeClient := s.client(s.Store, c)
+				defer closeClient()
+				token, err := refreshToken(ctx, client, v)
+				if err != nil {
+					return errors.New("cloudflare OAuth refresh failed; login again")
+				}
+				v.Token = token
+				raw, err := json.Marshal(v)
+				if err != nil {
+					return errors.New("cannot encode refreshed Cloudflare credentials; login again")
+				}
+				secret, err := s.Store.Encrypt(raw)
+				if err != nil {
+					return errors.New("cannot encrypt refreshed Cloudflare credentials; login again")
+				}
+				if err := s.Store.UpsertSetting(ctx, row.Name, secret); err != nil {
+					return errors.New("cannot save refreshed Cloudflare credentials; login again")
+				}
+			}
+			access = v.Token.AccessToken
+			return nil
+		})
+		return access, err
+	}
 	var access string
 	err := s.Store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Lock before reading, including across separate SQLite processes where

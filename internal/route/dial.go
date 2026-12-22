@@ -68,8 +68,8 @@ func (d *Dialer) dial(ctx context.Context, id *uint, address string, seen map[ui
 		return nil, errors.New("invalid proxy chain")
 	}
 	seen[*id] = true
-	var p store.Proxy
-	if err := d.Store.DB.WithContext(ctx).First(&p, *id).Error; err != nil {
+	p, err := d.Store.ProxyByID(ctx, *id)
+	if err != nil {
 		return nil, errors.New("proxy unavailable")
 	}
 	var settings Settings

@@ -99,9 +99,7 @@ type Service struct {
 
 func (s *Service) target(ctx context.Context, a Actor, id uint) (store.Connection, error) {
 	if a.Admin {
-		var c store.Connection
-		err := s.Store.DB.WithContext(ctx).Where("id = ? AND enabled = ?", id, true).First(&c).Error
-		if err == nil {
+		if c, err := s.Store.ConnectionByID(ctx, id); err == nil {
 			return c, nil
 		}
 	} else if cs, err := s.Store.AuthorizedConnections(ctx, a.Token, a.Anonymous); err == nil {

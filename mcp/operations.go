@@ -74,15 +74,14 @@ func registerOperations(server *sdk.Server, s *store.Store, token string, anonym
 			}
 			_ = json.Unmarshal(params.Arguments, &in)
 			if in.ConnectionID == 0 && in.ID != "" {
-				var file store.File
-				if s.DB.WithContext(ctx).First(&file, "id = ?", in.ID).Error == nil {
+				if file, err := s.GetFile(ctx, in.ID); err == nil {
 					in.ConnectionID = file.ConnectionID
 				}
 			}
 			actor := "anonymous"
 			if !anonymous {
-				var key store.Key
-				if s.DB.WithContext(ctx).Where("digest = ?", store.Digest(token)).First(&key).Error != nil {
+				key, err := s.KeyByDigest(ctx, store.Digest(token))
+				if err != nil {
 					return nil, errors.New("access denied")
 				}
 				actor = "key:" + strconv.FormatUint(uint64(key.ID), 10)
@@ -92,7 +91,7 @@ func registerOperations(server *sdk.Server, s *store.Store, token string, anonym
 				name = name[:100]
 			}
 			record := store.Call{Actor: actor, ConnectionID: in.ConnectionID, Tool: name, Status: "running"}
-			if s.DB.WithContext(ctx).Create(&record).Error != nil {
+			if s.RecordCall(ctx, &record) != nil {
 				return nil, errors.New("cannot record tool invocation")
 			}
 			started := time.Now()
@@ -109,7 +108,7 @@ func registerOperations(server *sdk.Server, s *store.Store, token string, anonym
 			}
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if s.DB.WithContext(saveCtx).Model(&record).Updates(map[string]any{"status": status, "duration_ms": time.Since(started).Milliseconds()}).Error != nil {
+			if s.FinishCall(saveCtx, record.ID, status, time.Since(started).Milliseconds()) != nil {
 				return nil, errors.New("cannot record tool result; side effects may have completed, do not retry")
 			}
 			return result, err

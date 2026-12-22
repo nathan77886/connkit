@@ -66,15 +66,14 @@ func NewWithOperations(s *store.Store, anonymous bool, cidrs []netip.Prefix, ori
 	}, &sdk.StreamableHTTPOptions{Stateless: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
-			db, err := s.DB.DB()
-			if err != nil || db.PingContext(r.Context()) != nil {
+			if err := s.Ping(r.Context()); err != nil {
 				http.Error(w, "unavailable", http.StatusServiceUnavailable)
 				return
 			}
 			_, _ = w.Write([]byte("ok\n"))
 			return
 		}
-		if r.URL.Path != "/mcp" && r.URL.Path != "/mcp/upload" && !strings.HasPrefix(r.URL.Path, "/mcp/upload-tasks/") {
+		if r.URL.Path != "/mcp" && r.URL.Path != "/mcp/upload" && r.URL.Path != "/mcp/reload" && !strings.HasPrefix(r.URL.Path, "/mcp/upload-tasks/") {
 			http.NotFound(w, r)
 			return
 		}
@@ -135,6 +134,20 @@ func NewWithOperations(s *store.Store, anonymous bool, cidrs []netip.Prefix, ori
 				http.Error(w, "invalid API key", http.StatusUnauthorized)
 				return
 			}
+		}
+		if r.URL.Path == "/mcp/reload" {
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			updated, etag, err := s.Refresh(r.Context())
+			if err != nil {
+				http.Error(w, "reload failed", http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"reloaded": true, "updated": updated, "etag": etag})
+			return
 		}
 		if r.URL.Path == "/mcp/upload" {
 			if r.Method != http.MethodPost {

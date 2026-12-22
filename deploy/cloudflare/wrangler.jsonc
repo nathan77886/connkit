@@ -1,0 +1,50 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "connkit-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-10-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  // Single slim container running connkit-mcp + connkit-rdp (no Admin, no external DB).
+  // "lite" instance: 1/16 vCPU, 256 MiB RAM, 2 GB disk — fits inside $5/mo Workers Paid plan.
+  "containers": [
+    {
+      "class_name": "ConnKitContainer",
+      "image": "./Dockerfile",
+      "image_build_context": "../..",
+      "instance_type": "lite",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CONNKIT_CONTAINER",
+        "class_name": "ConnKitContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ConnKitContainer"]
+    }
+  ],
+  // Non-sensitive configuration variables.
+  // Sensitive values MUST be set via `wrangler secret put`:
+  //   - CONNKIT_MASTER_KEY
+  //   - CONNKIT_R2_ENDPOINT
+  //   - CONNKIT_R2_ACCESS_KEY_ID
+  //   - CONNKIT_R2_SECRET_ACCESS_KEY
+  "vars": {
+    "CONNKIT_DB_DRIVER": "r2",
+    "CONNKIT_R2_BUCKET": "connkit-config",
+    "CONNKIT_R2_KEY": "connkit/config.enc.json",
+    "CONNKIT_R2_REGION": "auto",
+    "CONNKIT_R2_CACHE_TTL": "60s",
+    "CONNKIT_MCP_ADDR": ":8081",
+    "CONNKIT_MCP_ORIGINS": ""
+  }
+}

@@ -13,7 +13,6 @@ import (
 	"github.com/nathan77886/connkit/internal/store"
 	"golang.org/x/crypto/ssh"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"io"
 	"net/url"
 	"os"
@@ -295,9 +294,9 @@ func (s *Service) LoadConfig(ctx context.Context, requested ...string) (Config, 
 		return Config{}, "", err
 	}
 	var row store.Setting
-	if err = s.Store.DB.WithContext(ctx).First(&row, "name = ?", storageSettingName(profile)).Error; err != nil && profile == "default" {
+	if row, err = s.Store.GetSetting(ctx, storageSettingName(profile)); err != nil && profile == "default" {
 		// Read legacy/default settings written before profiles were introduced.
-		err = s.Store.DB.WithContext(ctx).First(&row, "name = ?", "s3").Error
+		row, err = s.Store.GetSetting(ctx, "s3")
 	}
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -341,8 +340,7 @@ func (s *Service) SaveConfig(ctx context.Context, c Config) error {
 		return err
 	}
 	if c.ProxyID != nil {
-		var p store.Proxy
-		if err := s.Store.DB.WithContext(ctx).First(&p, *c.ProxyID).Error; err != nil {
+		if _, err := s.Store.ProxyByID(ctx, *c.ProxyID); err != nil {
 			return errors.New("unknown storage proxy")
 		}
 	}
@@ -354,13 +352,13 @@ func (s *Service) SaveConfig(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	return s.Store.DB.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "name"}}, DoUpdates: clause.AssignmentColumns([]string{"secret", "updated_at"})}).Create(&store.Setting{Name: storageSettingName(c.Profile), Secret: secret, UpdatedAt: time.Now()}).Error
+	return s.Store.UpsertSetting(ctx, storageSettingName(c.Profile), secret)
 }
 
 // ListProfiles returns configured storage profiles without exposing secrets.
 func (s *Service) ListProfiles(ctx context.Context) ([]ProfileInfo, error) {
-	var rows []store.Setting
-	if err := s.Store.DB.WithContext(ctx).Where("name = ? OR name LIKE ?", "s3", "s3:%").Order("name").Find(&rows).Error; err != nil {
+	rows, err := s.Store.ListSettingsByPrefix(ctx, "s3", "s3:")
+	if err != nil {
 		return nil, errors.New("cannot list storage profiles")
 	}
 	out := make([]ProfileInfo, 0, len(rows))
@@ -426,7 +424,7 @@ func (s *Service) Prepare(ctx context.Context, actor Actor, in PrepareInput) (Pr
 	if err != nil {
 		return Prepared{}, err
 	}
-	if err = s.Store.DB.WithContext(ctx).Create(&file).Error; err != nil {
+	if err = s.Store.CreateFile(ctx, &file); err != nil {
 		return Prepared{}, errors.New("cannot record upload")
 	}
 	return Prepared{File: file, Upload: grant}, nil
@@ -434,8 +432,7 @@ func (s *Service) Prepare(ctx context.Context, actor Actor, in PrepareInput) (Pr
 
 func (s *Service) target(ctx context.Context, actor Actor, id uint) (store.Connection, error) {
 	if actor.Admin {
-		var target store.Connection
-		if err := s.Store.DB.WithContext(ctx).Where("id = ? AND enabled = ?", id, true).First(&target).Error; err == nil && target.Type == "ssh" {
+		if target, err := s.Store.ConnectionByID(ctx, id); err == nil && target.Type == "ssh" {
 			return target, nil
 		}
 	} else {
@@ -451,8 +448,8 @@ func (s *Service) target(ctx context.Context, actor Actor, id uint) (store.Conne
 	return store.Connection{}, errors.New("SSH connection access denied")
 }
 func (s *Service) owned(ctx context.Context, actor Actor, id string) (store.File, store.Connection, error) {
-	var file store.File
-	if err := s.Store.DB.WithContext(ctx).Where("id = ? AND owner = ?", id, actor.owner()).First(&file).Error; err != nil {
+	file, err := s.Store.GetOwnedFile(ctx, id, actor.owner())
+	if err != nil {
 		return file, store.Connection{}, errors.New("file not found")
 	}
 	target, err := s.target(ctx, actor, file.ConnectionID)
@@ -503,8 +500,8 @@ func (s *Service) Deliver(ctx context.Context, actor Actor, id string) (store.Fi
 	if err != nil {
 		return file, err
 	}
-	claimed := s.Store.DB.WithContext(ctx).Model(&store.File{}).Where("id = ? AND status = ?", file.ID, "prepared").Update("status", "delivering")
-	if claimed.Error != nil || claimed.RowsAffected != 1 {
+	ok, claimErr := s.Store.TransitionFileStatus(ctx, file.ID, "prepared", "delivering")
+	if claimErr != nil || !ok {
 		return file, errors.New("transfer already claimed or unavailable")
 	}
 	status := "delivered"
@@ -514,8 +511,7 @@ func (s *Service) Deliver(ctx context.Context, actor Actor, id string) (store.Fi
 	// Preserve the outcome even when the client disconnects; this cleanup is bounded.
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	result := s.Store.DB.WithContext(cleanup).Model(&store.File{}).Where("id = ? AND status = ?", file.ID, "delivering").Update("status", status)
-	if result.Error != nil {
+	if _, updateErr := s.Store.TransitionFileStatus(cleanup, file.ID, "delivering", status); updateErr != nil {
 		return file, errors.New("target outcome could not be recorded; inspect target before retrying")
 	}
 	file.Status = status
@@ -547,14 +543,15 @@ func (s *Service) Remove(ctx context.Context, actor Actor, id string) error {
 		return err
 	}
 	// Claim the object against a concurrent delivery before deleting it.
-	result := s.Store.DB.WithContext(ctx).Model(&store.File{}).Where("id = ? AND status = ?", file.ID, file.Status).Update("status", "removing")
-	if result.Error != nil || result.RowsAffected != 1 {
+	ok, claimErr := s.Store.TransitionFileStatus(ctx, file.ID, file.Status, "removing")
+	if claimErr != nil || !ok {
 		return errors.New("transfer status changed")
 	}
 	if err = cloud.Delete(ctx, file.ObjectKey); err != nil {
 		return err
 	}
-	return s.Store.DB.WithContext(ctx).Model(&store.File{}).Where("id = ? AND status = ?", file.ID, "removing").Update("status", "removed").Error
+	_, err = s.Store.TransitionFileStatus(ctx, file.ID, "removing", "removed")
+	return err
 }
 
 func deliverSSH(ctx context.Context, s *store.Store, target store.Connection, file store.File, signed string) error {
@@ -622,9 +619,7 @@ ln -- "$tmp" "$dest"
 
 // List returns a bounded transfer history for an invoking identity.
 func (s *Service) List(ctx context.Context, actor Actor) ([]store.File, error) {
-	out := []store.File{}
-	err := s.Store.DB.WithContext(ctx).Where("owner = ?", actor.owner()).Order("created_at DESC").Limit(100).Find(&out).Error
-	return out, err
+	return s.Store.ListOwnedFiles(ctx, actor.owner(), 100)
 }
 
 // Windows destinations use an explicit drive and forward slashes; UNC/device paths are rejected.

@@ -18,3 +18,9 @@ compose.local.yaml
 compose.yaml
 docs/agent-access-policy.md
 deploy/admin-nginx.conf
+
+# Local R2 config bundles (plaintext or encrypted) and Cloudflare Wrangler artifacts.
+*.local.json
+*.enc.json
+deploy/cloudflare/node_modules/
+deploy/cloudflare/.wrangler/
