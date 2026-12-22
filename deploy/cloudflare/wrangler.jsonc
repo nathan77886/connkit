@@ -7,6 +7,12 @@
   "observability": {
     "enabled": true
   },
+  "routes": [
+    {
+      "pattern": "dev-mcp-connkit.4nathan.com",
+      "custom_domain": true
+    }
+  ],
   // Single slim container running connkit-mcp + connkit-rdp (no Admin, no external DB).
   // "lite" instance: 1/16 vCPU, 256 MiB RAM, 2 GB disk — fits inside $5/mo Workers Paid plan.
   "containers": [

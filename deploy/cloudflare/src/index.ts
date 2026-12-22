@@ -34,24 +34,21 @@ export class ConnKitContainer extends Container<Env> {
   sleepAfter = "5m";
   enableInternet = true;
 
-  override get envVars(): Record<string, string> {
-    return {
-      CONNKIT_DB_DRIVER: this.env.CONNKIT_DB_DRIVER || "r2",
-      CONNKIT_MCP_ADDR: this.env.CONNKIT_MCP_ADDR || ":8081",
-      CONNKIT_MCP_ORIGINS: this.env.CONNKIT_MCP_ORIGINS || "",
-      CONNKIT_R2_BUCKET: this.env.CONNKIT_R2_BUCKET,
-      CONNKIT_R2_KEY: this.env.CONNKIT_R2_KEY || "connkit/config.enc.json",
-      CONNKIT_R2_REGION: this.env.CONNKIT_R2_REGION || "auto",
-      CONNKIT_R2_CACHE_TTL: this.env.CONNKIT_R2_CACHE_TTL || "60s",
-      CONNKIT_MASTER_KEY: this.env.CONNKIT_MASTER_KEY,
-      CONNKIT_R2_ENDPOINT: this.env.CONNKIT_R2_ENDPOINT,
-      CONNKIT_R2_ACCESS_KEY_ID: this.env.CONNKIT_R2_ACCESS_KEY_ID,
-      CONNKIT_R2_SECRET_ACCESS_KEY: this.env.CONNKIT_R2_SECRET_ACCESS_KEY,
-      // Explicitly never enable anonymous / trusted CIDR bypass on public internet.
-      CONNKIT_MCP_ANONYMOUS_ADDR: "",
-      CONNKIT_MCP_TRUSTED_CIDRS: "",
-    };
-  }
+  override envVars: Record<string, string> = {
+    CONNKIT_DB_DRIVER: this.env.CONNKIT_DB_DRIVER || "r2",
+    CONNKIT_MCP_ADDR: this.env.CONNKIT_MCP_ADDR || ":8081",
+    CONNKIT_R2_BUCKET: this.env.CONNKIT_R2_BUCKET,
+    CONNKIT_R2_KEY: this.env.CONNKIT_R2_KEY || "connkit/config.enc.json",
+    CONNKIT_R2_REGION: this.env.CONNKIT_R2_REGION || "auto",
+    CONNKIT_R2_CACHE_TTL: this.env.CONNKIT_R2_CACHE_TTL || "60s",
+    CONNKIT_MASTER_KEY: this.env.CONNKIT_MASTER_KEY,
+    CONNKIT_R2_ENDPOINT: this.env.CONNKIT_R2_ENDPOINT,
+    CONNKIT_R2_ACCESS_KEY_ID: this.env.CONNKIT_R2_ACCESS_KEY_ID,
+    CONNKIT_R2_SECRET_ACCESS_KEY: this.env.CONNKIT_R2_SECRET_ACCESS_KEY,
+    ...(this.env.CONNKIT_MCP_ORIGINS
+      ? { CONNKIT_MCP_ORIGINS: this.env.CONNKIT_MCP_ORIGINS }
+      : {}),
+  };
 
   override onStart(): void {
     console.log("ConnKitContainer started");
