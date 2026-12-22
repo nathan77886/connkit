@@ -13,7 +13,7 @@ export interface Env {
   CONNKIT_MCP_ORIGINS?: string;
 
   // Secrets (`wrangler secret put`)
-  CONNKIT_MASTER_KEY: string;
+  CONNKIT_MASTER_KEY?: string;
   CONNKIT_R2_ENDPOINT: string;
   CONNKIT_R2_ACCESS_KEY_ID: string;
   CONNKIT_R2_SECRET_ACCESS_KEY: string;
@@ -38,13 +38,15 @@ export class ConnKitContainer extends Container<Env> {
     CONNKIT_DB_DRIVER: this.env.CONNKIT_DB_DRIVER || "r2",
     CONNKIT_MCP_ADDR: this.env.CONNKIT_MCP_ADDR || ":8081",
     CONNKIT_R2_BUCKET: this.env.CONNKIT_R2_BUCKET,
-    CONNKIT_R2_KEY: this.env.CONNKIT_R2_KEY || "connkit/config.enc.json",
+    CONNKIT_R2_KEY: this.env.CONNKIT_R2_KEY || "connkit/config.json",
     CONNKIT_R2_REGION: this.env.CONNKIT_R2_REGION || "auto",
     CONNKIT_R2_CACHE_TTL: this.env.CONNKIT_R2_CACHE_TTL || "60s",
-    CONNKIT_MASTER_KEY: this.env.CONNKIT_MASTER_KEY,
     CONNKIT_R2_ENDPOINT: this.env.CONNKIT_R2_ENDPOINT,
     CONNKIT_R2_ACCESS_KEY_ID: this.env.CONNKIT_R2_ACCESS_KEY_ID,
     CONNKIT_R2_SECRET_ACCESS_KEY: this.env.CONNKIT_R2_SECRET_ACCESS_KEY,
+    ...(this.env.CONNKIT_MASTER_KEY
+      ? { CONNKIT_MASTER_KEY: this.env.CONNKIT_MASTER_KEY }
+      : {}),
     ...(this.env.CONNKIT_MCP_ORIGINS
       ? { CONNKIT_MCP_ORIGINS: this.env.CONNKIT_MCP_ORIGINS }
       : {}),
@@ -63,13 +65,16 @@ export class ConnKitContainer extends Container<Env> {
   }
 }
 
-const ALLOWED_PATHS = ["/mcp", "/mcp/upload", "/mcp/reload"];
+const ALLOWED_PATHS = ["/mcp", "/mcp/upload", "/mcp/reload", "/mcp/site-sync"];
 
 function isAllowedPath(pathname: string): boolean {
   if (ALLOWED_PATHS.includes(pathname)) {
     return true;
   }
-  return pathname.startsWith("/mcp/upload-tasks/");
+  return (
+    pathname.startsWith("/mcp/upload-tasks/") ||
+    pathname.startsWith("/mcp/site-sync-tasks/")
+  );
 }
 
 export default {

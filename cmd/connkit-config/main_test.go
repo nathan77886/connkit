@@ -50,7 +50,7 @@ func TestCLIInitKeygenValidatePushPullExport(t *testing.T) {
 	t.Setenv("CONNKIT_MASTER_KEY", master)
 	t.Setenv("CONNKIT_R2_ENDPOINT", srv.URL)
 	t.Setenv("CONNKIT_R2_BUCKET", "connkit-test")
-	t.Setenv("CONNKIT_R2_KEY", "connkit/config.enc.json")
+	t.Setenv("CONNKIT_R2_KEY", "connkit/config.json")
 	t.Setenv("CONNKIT_R2_ACCESS_KEY_ID", "ak")
 	t.Setenv("CONNKIT_R2_SECRET_ACCESS_KEY", "sk")
 	t.Setenv("CONNKIT_R2_ALLOW_HTTP", "true")
@@ -99,8 +99,11 @@ func TestCLIInitKeygenValidatePushPullExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pulled.Connections) != 1 || pulled.Connections[0].ID != 7 || len(pulled.Keys) != 2 {
+	if len(pulled.Connections) != 1 || pulled.Connections[0].ID != 7 || len(pulled.AllKeys()) != 2 {
 		t.Fatalf("unexpected pulled bundle: %+v", pulled)
+	}
+	if pulled.APIKeys[0].Token == "" || pulled.APIKeys[1].Token == "" {
+		t.Fatalf("expected plaintext tokens preserved in api_keys: %+v", pulled.APIKeys)
 	}
 
 	// Export from SQLite directly to R2.

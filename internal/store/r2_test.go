@@ -82,7 +82,7 @@ func TestEnvelopeEncryptionAndValidation(t *testing.T) {
 	bundle := ConfigBundle{
 		Version: BundleVersion,
 		Keys: []BundleKey{
-			{ID: 1, Name: "agent", Token: "ck_plaintext_secret_token", Enabled: true, ConnectionIDs: []uint{10}},
+			{ID: 1, Name: "agent", Token: "ck_plaintext_secret_token", Enabled: BoolPtr(true), ConnectionIDs: []uint{10}},
 		},
 		Proxies: []BundleProxy{
 			{ID: 1, Name: "jump", Type: "http", Settings: json.RawMessage(`{"host":"proxy.example.com","port":8080,"password":"proxy-secret"}`)},
@@ -238,7 +238,7 @@ func TestR2StoreCacheETagHotReloadAndExport(t *testing.T) {
 	bundle.Connections = append(bundle.Connections, BundleConnection{
 		ID: 99, Name: "redis-cache", Type: "redis", Enabled: true, Settings: json.RawMessage(`{"host":"redis.example.com"}`),
 	})
-	bundle.Keys[0].ConnectionIDs = append(bundle.Keys[0].ConnectionIDs, 99)
+	bundle.APIKeys[0].ConnectionIDs = append(bundle.APIKeys[0].ConnectionIDs, 99)
 	updatedEnv, err := EncryptEnvelope(bundle, master)
 	if err != nil {
 		t.Fatal(err)
@@ -359,5 +359,106 @@ func TestS3R2ClientHTTPProtocol(t *testing.T) {
 	_, _, err = client.GetObject(ctx, cfg.Bucket, cfg.Key, getETag)
 	if err != ErrNotModified {
 		t.Fatalf("expected ErrNotModified on matching ETag, got %v", err)
+	}
+}
+
+func TestR2PlaintextMultiTokenWildcardAndWriteThrough(t *testing.T) {
+	ctx := context.Background()
+	rawJSON := []byte(`{
+  "version": 1,
+  "api_keys": [
+    {
+      "name": "primary-agent",
+      "token": "ck_primary_plaintext_token_123456",
+      "connections": ["*"]
+    },
+    {
+      "name": "scoped-agent",
+      "token": "ck_scoped_plaintext_token_789012",
+      "connections": [10]
+    },
+    {
+      "name": "legacy-hash-agent",
+      "token_hash": "` + Digest("ck_legacy_hashed_token_345678") + `",
+      "connections": [20]
+    },
+    {
+      "name": "disabled-agent",
+      "token": "ck_disabled_token_999999",
+      "enabled": false,
+      "connections": ["*"]
+    }
+  ],
+  "proxies": [],
+  "connections": [
+    {"id": 10, "name": "ssh-1", "type": "ssh", "enabled": true, "settings": {"host": "1.1.1.1"}},
+    {"id": 20, "name": "pg-1", "type": "postgres", "enabled": true, "settings": {"host": "2.2.2.2"}},
+    {"id": 30, "name": "off-1", "type": "ssh", "enabled": false, "settings": {"host": "3.3.3.3"}}
+  ]
+}`)
+
+	client := newMemoryR2Client()
+	if _, err := client.PutObject(ctx, "connkit-config", DefaultR2Key, rawJSON); err != nil {
+		t.Fatal(err)
+	}
+
+	// OpenR2WithClient with EMPTY masterKey must succeed for plaintext JSON.
+	s, err := OpenR2WithClient(client, "connkit-config", DefaultR2Key, time.Minute, "")
+	if err != nil {
+		t.Fatalf("OpenR2WithClient without masterKey: %v", err)
+	}
+	defer s.Close()
+
+	// Primary wildcard token sees all enabled connections (10 and 20, not disabled 30).
+	conns, err := s.AuthorizedConnections(ctx, "ck_primary_plaintext_token_123456", false)
+	if err != nil || len(conns) != 2 {
+		t.Fatalf("wildcard token: len=%d err=%v", len(conns), err)
+	}
+	// Scoped plaintext token sees only connection 10.
+	conns, err = s.AuthorizedConnections(ctx, "ck_scoped_plaintext_token_789012", false)
+	if err != nil || len(conns) != 1 || conns[0].ID != 10 {
+		t.Fatalf("scoped token: conns=%+v err=%v", conns, err)
+	}
+	// Legacy token_hash sees only connection 20.
+	conns, err = s.AuthorizedConnections(ctx, "ck_legacy_hashed_token_345678", false)
+	if err != nil || len(conns) != 1 || conns[0].ID != 20 {
+		t.Fatalf("legacy hash token: conns=%+v err=%v", conns, err)
+	}
+	// Disabled token is rejected.
+	if _, err := s.AuthorizedConnections(ctx, "ck_disabled_token_999999", false); err == nil {
+		t.Fatal("expected disabled token to be rejected")
+	}
+
+	// OAuth setting write-through stays plaintext JSON and preserves plaintext tokens.
+	sec, err := s.Encrypt(json.RawMessage(`{"Token":{"access_token":"refreshed"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertSetting(ctx, "colab:auth:39", sec); err != nil {
+		t.Fatalf("UpsertSetting: %v", err)
+	}
+	written, _, err := client.GetObject(ctx, "connkit-config", DefaultR2Key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(written), "ck_primary_plaintext_token_123456") || !strings.Contains(string(written), "colab:auth:39") {
+		t.Fatalf("write-through lost plaintext token or setting: %s", string(written))
+	}
+
+	// Colab lease lifecycle in R2 mode (no DB).
+	lease := ColabLease{ConnectionID: 39, Endpoint: "m-s-abc", Owner: "key:1", ExpiresAt: time.Now().Add(-time.Second)}
+	if err := s.CreateColabLease(ctx, &lease); err != nil {
+		t.Fatalf("CreateColabLease: %v", err)
+	}
+	expired, err := s.ListExpiredColabLeases(ctx, time.Now())
+	if err != nil || len(expired) != 1 || expired[0].Endpoint != "m-s-abc" {
+		t.Fatalf("ListExpiredColabLeases: %+v %v", expired, err)
+	}
+	if err := s.DeleteColabLease(ctx, 39, "m-s-abc"); err != nil {
+		t.Fatalf("DeleteColabLease: %v", err)
+	}
+	leases, err := s.ListColabLeases(ctx, 39)
+	if err != nil || len(leases) != 0 {
+		t.Fatalf("ListColabLeases after delete: %+v %v", leases, err)
 	}
 }

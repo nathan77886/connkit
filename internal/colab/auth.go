@@ -62,14 +62,12 @@ type Status struct {
 func key(id uint) string { return fmt.Sprintf("colab:auth:%d", id) }
 
 func (s Service) load(ctx context.Context, id uint) (store.Connection, authorization, error) {
-	var c store.Connection
 	var a authorization
-	db := s.Store.DB.WithContext(ctx)
-	if err := db.First(&c, "id = ? AND type = ?", id, store.Colab).Error; err != nil {
+	c, err := s.Store.ConnectionByIDAndType(ctx, id, store.Colab)
+	if err != nil {
 		return c, a, errors.New("select a Colab connection")
 	}
-	var r store.Setting
-	err := db.First(&r, "name = ?", key(id)).Error
+	r, err := s.Store.GetSetting(ctx, key(id))
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return c, a, nil
 	}
@@ -82,6 +80,26 @@ func (s Service) load(ctx context.Context, id uint) (store.Connection, authoriza
 // Serialize grant changes and rotating refresh tokens across both processes.
 // A write lock also works on SQLite. Route lookups share its single connection.
 func (s Service) update(ctx context.Context, id uint, change func(Service, store.Connection, *authorization) error) error {
+	if s.Store.IsR2() {
+		return s.Store.WithR2OAuthLock(func() error {
+			c, a, err := s.load(ctx, id)
+			if err != nil {
+				return err
+			}
+			if err = change(s, c, &a); err != nil {
+				return err
+			}
+			raw, err := json.Marshal(a)
+			if err != nil {
+				return err
+			}
+			secret, err := s.Store.Encrypt(raw)
+			if err != nil {
+				return err
+			}
+			return s.Store.UpsertSetting(ctx, key(id), secret)
+		})
+	}
 	return s.Store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&store.Connection{}).Where("id = ? AND type = ?", id, store.Colab).UpdateColumn("updated_at", gorm.Expr("updated_at")).Error; err != nil {
 			return err
@@ -140,6 +158,11 @@ func (s Service) Import(ctx context.Context, id uint, v ADC) error {
 }
 
 func (s Service) Clear(ctx context.Context, id uint) error {
+	if s.Store.IsR2() {
+		return s.Store.WithR2OAuthLock(func() error {
+			return s.Store.DeleteSettings(ctx, key(id))
+		})
+	}
 	return s.Store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Serialize with token exchange/refresh so a completed clear cannot be undone.
 		if err := tx.Model(&store.Connection{}).Where("id = ? AND type = ?", id, store.Colab).UpdateColumn("updated_at", gorm.Expr("updated_at")).Error; err != nil {

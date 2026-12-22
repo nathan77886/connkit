@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -52,6 +53,24 @@ func (s *Store) ConnectionByID(ctx context.Context, id uint) (Connection, error)
 	}
 	var c Connection
 	err := s.DB.WithContext(ctx).Where("id = ? AND enabled = ?", id, true).First(&c).Error
+	return c, err
+}
+
+// ConnectionByIDAndType returns a connection by ID and type (including disabled ones).
+func (s *Store) ConnectionByIDAndType(ctx context.Context, id uint, typ string) (Connection, error) {
+	if s.r2 != nil {
+		snap, err := s.r2.ensureFresh(ctx)
+		if err != nil {
+			return Connection{}, err
+		}
+		c, ok := snap.connsByID[id]
+		if !ok || c.Type != typ {
+			return Connection{}, gorm.ErrRecordNotFound
+		}
+		return c, nil
+	}
+	var c Connection
+	err := s.DB.WithContext(ctx).First(&c, "id = ? AND type = ?", id, typ).Error
 	return c, err
 }
 
@@ -302,4 +321,66 @@ func (s *Store) FinishCall(ctx context.Context, id uint, status string, duration
 		return errors.New("missing call id")
 	}
 	return s.DB.WithContext(ctx).Model(&Call{ID: id}).Updates(map[string]any{"status": status, "duration_ms": durationMS}).Error
+}
+
+func colabLeaseKey(connectionID uint, endpoint string) string {
+	return fmt.Sprintf("%d:%s", connectionID, endpoint)
+}
+
+// ListColabLeases returns all tracked Colab leases for a connection.
+func (s *Store) ListColabLeases(ctx context.Context, connectionID uint) ([]ColabLease, error) {
+	if s.r2 != nil {
+		s.r2.mu.RLock()
+		out := make([]ColabLease, 0)
+		for _, l := range s.r2.colabLeases {
+			if l.ConnectionID == connectionID {
+				out = append(out, l)
+			}
+		}
+		s.r2.mu.RUnlock()
+		return out, nil
+	}
+	var leases []ColabLease
+	err := s.DB.WithContext(ctx).Where("connection_id = ?", connectionID).Find(&leases).Error
+	return leases, err
+}
+
+// CreateColabLease records a new Colab runtime lease.
+func (s *Store) CreateColabLease(ctx context.Context, lease *ColabLease) error {
+	if s.r2 != nil {
+		s.r2.mu.Lock()
+		s.r2.colabLeases[colabLeaseKey(lease.ConnectionID, lease.Endpoint)] = *lease
+		s.r2.mu.Unlock()
+		return nil
+	}
+	return s.DB.WithContext(ctx).Create(lease).Error
+}
+
+// DeleteColabLease removes a Colab runtime lease.
+func (s *Store) DeleteColabLease(ctx context.Context, connectionID uint, endpoint string) error {
+	if s.r2 != nil {
+		s.r2.mu.Lock()
+		delete(s.r2.colabLeases, colabLeaseKey(connectionID, endpoint))
+		s.r2.mu.Unlock()
+		return nil
+	}
+	return s.DB.WithContext(ctx).Where("connection_id = ? AND endpoint = ?", connectionID, endpoint).Delete(&ColabLease{}).Error
+}
+
+// ListExpiredColabLeases returns all Colab leases whose expiry is at or before now.
+func (s *Store) ListExpiredColabLeases(ctx context.Context, now time.Time) ([]ColabLease, error) {
+	if s.r2 != nil {
+		s.r2.mu.RLock()
+		out := make([]ColabLease, 0)
+		for _, l := range s.r2.colabLeases {
+			if !l.ExpiresAt.After(now) {
+				out = append(out, l)
+			}
+		}
+		s.r2.mu.RUnlock()
+		return out, nil
+	}
+	var leases []ColabLease
+	err := s.DB.WithContext(ctx).Where("expires_at <= ?", now).Find(&leases).Error
+	return leases, err
 }

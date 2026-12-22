@@ -4,7 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
+	"os"
+	"runtime/debug"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -80,12 +86,14 @@ func registerOperations(server *sdk.Server, s *store.Store, token string, anonym
 				}
 			}
 			actor := "anonymous"
+			apiKeyName := "anonymous"
 			if !anonymous {
 				key, err := s.KeyByDigest(ctx, store.Digest(token))
 				if err != nil {
 					return nil, errors.New("access denied")
 				}
 				actor = "key:" + strconv.FormatUint(uint64(key.ID), 10)
+				apiKeyName = key.Name
 			}
 			name := params.Name
 			if len(name) > 100 {
@@ -96,21 +104,53 @@ func registerOperations(server *sdk.Server, s *store.Store, token string, anonym
 				return nil, errors.New("cannot record tool invocation")
 			}
 			started := time.Now()
-			result, err := next(ctx, method, req)
+			result, err := func() (res sdk.Result, callErr error) {
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("connkit mcp tool %q panicked: %v\n%s", name, rec, debug.Stack())
+						res = nil
+						callErr = errors.New("internal tool error")
+					}
+				}()
+				return next(ctx, method, req)
+			}()
 			status := "success"
+			errMsg := ""
 			if err != nil {
 				status = "error"
+				errMsg = truncateString(err.Error(), 256)
 			}
-			if r, ok := result.(*sdk.CallToolResult); ok && r.IsError {
+			if r, ok := result.(*sdk.CallToolResult); ok && r != nil && r.IsError {
 				status = "error"
+				if errMsg == "" {
+					errMsg = extractToolErrorText(r)
+				}
 			}
 			if ctx.Err() != nil {
 				status = "unknown"
+				if errMsg == "" {
+					errMsg = truncateString(ctx.Err().Error(), 256)
+				}
 			}
+			durationMS := time.Since(started).Milliseconds()
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if s.FinishCall(saveCtx, record.ID, status, time.Since(started).Milliseconds()) != nil {
+			if s.FinishCall(saveCtx, record.ID, status, durationMS) != nil {
 				return nil, errors.New("cannot record tool result; side effects may have completed, do not retry")
+			}
+			if s.IsR2() {
+				emitR2AuditLog(r2AuditEntry{
+					Event:        "mcp_tool_call",
+					Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
+					Actor:        actor,
+					APIKeyName:   apiKeyName,
+					ToolName:     name,
+					ConnectionID: in.ConnectionID,
+					Status:       status,
+					DurationMS:   durationMS,
+					Error:        errMsg,
+					ArgsSummary:  summarizeArgs(params.Arguments),
+				})
 			}
 			return result, err
 		}
@@ -192,4 +232,141 @@ func registerColab(server *sdk.Server, service *operations.Service, actor operat
 	sdk.AddTool(server, &sdk.Tool{Name: "colab_file_write", Description: "Create or replace a Colab runtime file (format text or base64, up to 256 KiB)."}, func(ctx context.Context, _ *sdk.CallToolRequest, in Write) (*sdk.CallToolResult, any, error) {
 		return call(ctx, in.ID, "colab_file_write", colab.Input{SessionID: in.SessionID, File: in.File})
 	})
+}
+
+var (
+	auditWriterMu sync.Mutex
+	auditWriter   io.Writer = os.Stdout
+)
+
+type r2AuditEntry struct {
+	Event        string         `json:"event"`
+	Timestamp    string         `json:"timestamp"`
+	Actor        string         `json:"actor"`
+	APIKeyName   string         `json:"api_key_name"`
+	ToolName     string         `json:"tool_name"`
+	ConnectionID uint           `json:"connection_id,omitempty"`
+	Status       string         `json:"status"`
+	DurationMS   int64          `json:"duration_ms"`
+	Error        string         `json:"error,omitempty"`
+	ArgsSummary  map[string]any `json:"args_summary,omitempty"`
+}
+
+func emitR2AuditLog(entry r2AuditEntry) {
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	line = append(line, '\n')
+	auditWriterMu.Lock()
+	defer auditWriterMu.Unlock()
+	if auditWriter != nil {
+		_, _ = auditWriter.Write(line)
+	}
+}
+
+func truncateString(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+func extractToolErrorText(r *sdk.CallToolResult) string {
+	if r == nil {
+		return ""
+	}
+	for _, c := range r.Content {
+		if tc, ok := c.(*sdk.TextContent); ok && tc != nil && tc.Text != "" {
+			return truncateString(tc.Text, 256)
+		}
+	}
+	return ""
+}
+
+func isSensitiveKey(k string) bool {
+	lower := strings.ToLower(k)
+	for _, needle := range []string{
+		"password", "passwd", "secret", "token", "apikey", "api_key",
+		"authorization", "auth", "cookie", "credential", "passphrase",
+		"private_key", "privatekey", "access_key", "secret_key",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// summarizeArgs builds a bounded, redacted summary of top-level MCP tool arguments
+// suitable for stdout audit logging without leaking credentials or large payloads.
+func summarizeArgs(raw json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if isSensitiveKey(k) {
+			out[k] = "[REDACTED]"
+			continue
+		}
+		switch k {
+		case "body", "code", "content", "stdin", "document", "params", "env", "files", "tool_arguments":
+			out[k] = summarizeOpaque(v)
+		default:
+			out[k] = sanitizeValue(v, 0)
+		}
+	}
+	return out
+}
+
+func summarizeOpaque(v any) any {
+	switch x := v.(type) {
+	case string:
+		return "[omitted:" + strconv.Itoa(len(x)) + "B]"
+	case []any:
+		return "[items:" + strconv.Itoa(len(x)) + "]"
+	case map[string]any:
+		return "[fields:" + strconv.Itoa(len(x)) + "]"
+	default:
+		return "[omitted]"
+	}
+}
+
+func sanitizeValue(v any, depth int) any {
+	if depth >= 2 {
+		return summarizeOpaque(v)
+	}
+	switch x := v.(type) {
+	case nil, bool, float64:
+		return x
+	case string:
+		return truncateString(x, 120)
+	case []any:
+		if len(x) > 8 {
+			return "[items:" + strconv.Itoa(len(x)) + "]"
+		}
+		res := make([]any, 0, len(x))
+		for _, item := range x {
+			res = append(res, sanitizeValue(item, depth+1))
+		}
+		return res
+	case map[string]any:
+		res := make(map[string]any, len(x))
+		for k, val := range x {
+			if isSensitiveKey(k) {
+				res[k] = "[REDACTED]"
+			} else {
+				res[k] = sanitizeValue(val, depth+1)
+			}
+		}
+		return res
+	default:
+		return "[omitted]"
+	}
 }

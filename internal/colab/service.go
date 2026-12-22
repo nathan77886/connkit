@@ -185,8 +185,8 @@ func (s Service) Run(ctx context.Context, c store.Connection, owner, tool string
 }
 
 func (cl client) active(ctx context.Context, owner, tool string, in Input) (any, error) {
-	var leases []store.ColabLease
-	if err := cl.Store.DB.WithContext(ctx).Where("connection_id = ?", cl.conn.ID).Find(&leases).Error; err != nil {
+	leases, err := cl.Store.ListColabLeases(ctx, cl.conn.ID)
+	if err != nil {
 		return nil, err
 	}
 	managed := make(map[string]store.ColabLease)
@@ -284,7 +284,7 @@ func (cl client) create(ctx context.Context, q url.Values, owner string, in Inpu
 	lease := store.ColabLease{ConnectionID: cl.conn.ID, Endpoint: a.Endpoint, Owner: owner, ExpiresAt: expires}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	if err := cl.Store.DB.WithContext(saveCtx).Create(&lease).Error; err != nil {
+	if err := cl.Store.CreateColabLease(saveCtx, &lease); err != nil {
 		result.Failure = "cannot track Colab session"
 		return result, nil
 	}
@@ -367,8 +367,8 @@ func (s Service) StartReaper(parent context.Context) func() {
 }
 
 func (s Service) reap(ctx context.Context) {
-	var leases []store.ColabLease
-	if err := s.Store.DB.WithContext(ctx).Where("expires_at <= ?", time.Now()).Find(&leases).Error; err != nil {
+	leases, err := s.Store.ListExpiredColabLeases(ctx, time.Now())
+	if err != nil {
 		if ctx.Err() == nil {
 			slog.Error("cannot load expired Colab sessions")
 		}
@@ -379,8 +379,7 @@ func (s Service) reap(ctx context.Context) {
 			return
 		}
 		timeout, cancel := context.WithTimeout(ctx, 20*time.Second)
-		var c store.Connection
-		err := s.Store.DB.WithContext(timeout).First(&c, "id = ? AND type = ?", l.ConnectionID, store.Colab).Error
+		c, err := s.Store.ConnectionByIDAndType(timeout, l.ConnectionID, store.Colab)
 		if err == nil {
 			err = s.forConnection(c).stop(timeout, l.Endpoint)
 		}

@@ -37,7 +37,7 @@ USER connkit
 ENV CONNKIT_DB_DRIVER=r2 \
     CONNKIT_MCP_ADDR=:8081 \
     CONNKIT_R2_REGION=auto \
-    CONNKIT_R2_KEY=connkit/config.enc.json \
+    CONNKIT_R2_KEY=connkit/config.json \
     CONNKIT_R2_CACHE_TTL=60s \
     GOMEMLIMIT=200MiB \
     GOGC=50

@@ -5,7 +5,13 @@
   "compatibility_date": "2025-10-08",
   "compatibility_flags": ["nodejs_compat"],
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true
+    }
   },
   "routes": [
     {
@@ -40,14 +46,15 @@
   ],
   // Non-sensitive configuration variables.
   // Sensitive values MUST be set via `wrangler secret put`:
-  //   - CONNKIT_MASTER_KEY
   //   - CONNKIT_R2_ENDPOINT
   //   - CONNKIT_R2_ACCESS_KEY_ID
   //   - CONNKIT_R2_SECRET_ACCESS_KEY
+  // Optional (only needed for legacy encrypted R2 envelopes):
+  //   - CONNKIT_MASTER_KEY
   "vars": {
     "CONNKIT_DB_DRIVER": "r2",
     "CONNKIT_R2_BUCKET": "connkit-config",
-    "CONNKIT_R2_KEY": "connkit/config.enc.json",
+    "CONNKIT_R2_KEY": "connkit/config.json",
     "CONNKIT_R2_REGION": "auto",
     "CONNKIT_R2_CACHE_TTL": "60s",
     "CONNKIT_MCP_ADDR": ":8081",

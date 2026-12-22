@@ -274,6 +274,18 @@ func TestSSHProxyHostPinningAndCancellation(t *testing.T) {
 	if _, err = c.Write([]byte("hello\n")); err != nil {
 		t.Fatal(err)
 	}
+	if err = c.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("SSH proxy SetDeadline failed: %v", err)
+	}
+	if err = c.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("SSH proxy SetReadDeadline failed: %v", err)
+	}
+	if err = c.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("SSH proxy SetWriteDeadline failed: %v", err)
+	}
+	if err = c.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("SSH proxy clear SetDeadline failed: %v", err)
+	}
 	line, err := bufio.NewReader(c).ReadString('\n')
 	if err != nil || line != "hello\n" {
 		t.Fatalf("forwarding failed: %s %v", line, err)

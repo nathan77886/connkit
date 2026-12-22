@@ -260,6 +260,15 @@ func (s *Store) AuthorizedConnections(ctx context.Context, token string, anonymo
 		if !ok || !key.Enabled || (key.ExpiresAt != nil && !key.ExpiresAt.After(s.r2.now())) {
 			return nil, gorm.ErrRecordNotFound
 		}
+		if snap.wildcardDigests[key.Digest] {
+			out := make([]Connection, 0, len(snap.connsOrdered))
+			for _, c := range snap.connsOrdered {
+				if c.Enabled {
+					out = append(out, c)
+				}
+			}
+			return out, nil
+		}
 		if len(key.ConnectionIDs) == 0 {
 			return []Connection{}, nil
 		}

@@ -303,5 +303,5 @@ func (cl client) stop(ctx context.Context, id string) error {
 	if err != nil && !errors.Is(err, statusError(404)) {
 		return err
 	}
-	return cl.Store.DB.WithContext(ctx).Where("connection_id = ? AND endpoint = ?", cl.conn.ID, id).Delete(&store.ColabLease{}).Error
+	return cl.Store.DeleteColabLease(ctx, cl.conn.ID, id)
 }

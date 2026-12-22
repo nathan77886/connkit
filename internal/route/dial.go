@@ -125,7 +125,7 @@ func (d *Dialer) dial(ctx context.Context, id *uint, address string, seen map[ui
 			_ = client.Close()
 			return nil, errors.New("SSH forwarding failed")
 		}
-		return guard(ctx, tunnel, []io.Closer{client}), nil
+		return guard(ctx, &deadlineSafeConn{Conn: tunnel}, []io.Closer{client}), nil
 	}
 	if p.Type == "https" {
 		secure := tls.Client(c, &tls.Config{ServerName: settings.Host, MinVersion: tls.VersionTLS12})
@@ -176,6 +176,41 @@ type bufferedConn struct {
 }
 
 func (c *bufferedConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
+
+// deadlineSafeConn wraps a net.Conn (such as x/crypto/ssh's tcpChan) whose
+// Set*Deadline methods return "deadline not supported". Request/handshake
+// timeouts remain enforced by the enclosing guardedConn context cancellation.
+type deadlineSafeConn struct {
+	net.Conn
+}
+
+func isDeadlineUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errors.ErrUnsupported) || strings.Contains(strings.ToLower(err.Error()), "deadline not supported")
+}
+
+func (c *deadlineSafeConn) SetDeadline(t time.Time) error {
+	if err := c.Conn.SetDeadline(t); err != nil && !isDeadlineUnsupported(err) {
+		return err
+	}
+	return nil
+}
+
+func (c *deadlineSafeConn) SetReadDeadline(t time.Time) error {
+	if err := c.Conn.SetReadDeadline(t); err != nil && !isDeadlineUnsupported(err) {
+		return err
+	}
+	return nil
+}
+
+func (c *deadlineSafeConn) SetWriteDeadline(t time.Time) error {
+	if err := c.Conn.SetWriteDeadline(t); err != nil && !isDeadlineUnsupported(err) {
+		return err
+	}
+	return nil
+}
 
 type guardedConn struct {
 	net.Conn

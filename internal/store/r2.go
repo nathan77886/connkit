@@ -33,7 +33,7 @@ const (
 	EnvelopeFormat  = "connkit-config-envelope"
 	EnvelopeVersion = 1
 	BundleVersion   = 1
-	DefaultR2Key    = "connkit/config.enc.json"
+	DefaultR2Key    = "connkit/config.json"
 	DefaultR2TTL    = 60 * time.Second
 )
 
@@ -126,32 +126,143 @@ type EncryptedEnvelope struct {
 	Ciphertext string    `json:"ciphertext"`
 }
 
-// ConfigBundle is the plaintext configuration document edited locally and
-// encrypted into an EncryptedEnvelope before uploading to R2.
+// ConfigBundle is the configuration document stored in R2 (plaintext JSON by
+// default, or wrapped in an EncryptedEnvelope for legacy encrypted deployments).
 type ConfigBundle struct {
 	Version         int                        `json:"version"`
 	ExportedAt      time.Time                  `json:"exported_at,omitempty"`
 	AccessPolicy    AccessPolicy               `json:"access_policy"`
-	Keys            []BundleKey                `json:"keys"`
+	APIKeys         []BundleKey                `json:"api_keys,omitempty"`
+	Keys            []BundleKey                `json:"keys,omitempty"`
 	Proxies         []BundleProxy              `json:"proxies"`
 	Connections     []BundleConnection         `json:"connections"`
 	StorageProfiles map[string]json.RawMessage `json:"storage_profiles,omitempty"`
 	Settings        map[string]json.RawMessage `json:"settings,omitempty"`
 }
 
+// ConnectionRef represents either a wildcard ("*") or a numeric connection ID
+// in an api_keys[].connections array.
+type ConnectionRef struct {
+	Wildcard bool
+	ID       uint
+}
+
+// MarshalJSON encodes a wildcard as "*" and a connection ID as a JSON number.
+func (r ConnectionRef) MarshalJSON() ([]byte, error) {
+	if r.Wildcard {
+		return []byte(`"*"`), nil
+	}
+	return []byte(strconv.FormatUint(uint64(r.ID), 10)), nil
+}
+
+// UnmarshalJSON accepts "*", numeric connection IDs (e.g. 15), or string IDs (e.g. "15").
+func (r *ConnectionRef) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return errors.New("empty connection reference")
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "*" {
+			r.Wildcard = true
+			r.ID = 0
+			return nil
+		}
+		id, err := strconv.ParseUint(s, 10, 64)
+		if err != nil || id == 0 {
+			return fmt.Errorf("invalid connection reference %q", s)
+		}
+		r.Wildcard = false
+		r.ID = uint(id)
+		return nil
+	}
+	var id uint
+	if err := json.Unmarshal(trimmed, &id); err != nil || id == 0 {
+		return fmt.Errorf("invalid connection reference %s", string(trimmed))
+	}
+	r.Wildcard = false
+	r.ID = id
+	return nil
+}
+
+// BoolPtr returns a pointer to b, convenient for BundleKey.Enabled.
+func BoolPtr(b bool) *bool { return &b }
+
 // BundleKey represents an MCP API key in ConfigBundle.
-// If Token is provided during local editing, ValidateBundle hashes it into Digest
-// and Prefix and clears Token before encryption.
+// Plaintext R2 configs can specify `token` and `connections: ["*"]` directly;
+// legacy `token_hash`, `digest`, and `connection_ids` remain fully supported.
 type BundleKey struct {
-	ID            uint       `json:"id"`
-	Name          string     `json:"name"`
-	Token         string     `json:"token,omitempty"`
-	Digest        string     `json:"digest"`
-	Prefix        string     `json:"prefix"`
-	Enabled       bool       `json:"enabled"`
-	ConnectionIDs []uint     `json:"connection_ids"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at,omitempty"`
+	ID            uint            `json:"id,omitempty"`
+	Name          string          `json:"name"`
+	Token         string          `json:"token,omitempty"`
+	TokenHash     string          `json:"token_hash,omitempty"`
+	Digest        string          `json:"digest,omitempty"`
+	Prefix        string          `json:"prefix,omitempty"`
+	Enabled       *bool           `json:"enabled,omitempty"`
+	Connections   []ConnectionRef `json:"connections,omitempty"`
+	ConnectionIDs []uint          `json:"connection_ids,omitempty"`
+	ExpiresAt     *time.Time      `json:"expires_at,omitempty"`
+	CreatedAt     time.Time       `json:"created_at,omitempty"`
+}
+
+// IsEnabled reports whether the key is active (defaults to true when omitted).
+func (k BundleKey) IsEnabled() bool {
+	return k.Enabled == nil || *k.Enabled
+}
+
+func (k BundleKey) effectiveDigest() string {
+	if k.Token != "" {
+		return Digest(k.Token)
+	}
+	if k.TokenHash != "" {
+		return strings.ToLower(strings.TrimSpace(k.TokenHash))
+	}
+	return strings.ToLower(strings.TrimSpace(k.Digest))
+}
+
+func (k BundleKey) effectivePrefix() string {
+	if k.Prefix != "" {
+		return k.Prefix
+	}
+	if len(k.Token) >= 8 {
+		return k.Token[:8]
+	}
+	return k.Token
+}
+
+func (k BundleKey) effectiveAccess() (wildcard bool, ids []uint) {
+	seen := make(map[uint]bool)
+	for _, ref := range k.Connections {
+		if ref.Wildcard {
+			return true, nil
+		}
+		if ref.ID != 0 && !seen[ref.ID] {
+			seen[ref.ID] = true
+			ids = append(ids, ref.ID)
+		}
+	}
+	for _, id := range k.ConnectionIDs {
+		if id != 0 && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if ids == nil {
+		ids = []uint{}
+	}
+	return false, ids
+}
+
+// AllKeys returns all keys declared in APIKeys and legacy Keys.
+func (b ConfigBundle) AllKeys() []BundleKey {
+	out := make([]BundleKey, 0, len(b.APIKeys)+len(b.Keys))
+	out = append(out, b.APIKeys...)
+	out = append(out, b.Keys...)
+	return out
 }
 
 // BundleProxy represents an outbound proxy definition with plaintext settings.
@@ -167,6 +278,7 @@ type BundleProxy struct {
 
 // BundleConnection represents a target connection with plaintext settings.
 type BundleConnection struct {
+	Group          string          `json:"group,omitempty"`
 	ID             uint            `json:"id"`
 	Name           string          `json:"name"`
 	Type           string          `json:"type"`
@@ -252,38 +364,59 @@ func ValidateBundle(b *ConfigBundle) error {
 		connIDs[c.ID] = true
 	}
 
-	keyIDs := make(map[uint]bool, len(b.Keys))
-	digests := make(map[string]bool, len(b.Keys))
-	for i := range b.Keys {
-		k := &b.Keys[i]
-		if k.ID == 0 {
-			k.ID = uint(i + 1)
-		}
-		if keyIDs[k.ID] {
-			return fmt.Errorf("duplicate key id %d", k.ID)
-		}
-		keyIDs[k.ID] = true
-		if k.Token != "" {
-			k.Digest = Digest(k.Token)
-			if k.Prefix == "" {
-				if len(k.Token) >= 8 {
-					k.Prefix = k.Token[:8]
-				} else {
-					k.Prefix = k.Token
-				}
+	keyIDs := make(map[uint]bool, len(b.APIKeys)+len(b.Keys))
+	for _, k := range b.APIKeys {
+		if k.ID != 0 {
+			if keyIDs[k.ID] {
+				return fmt.Errorf("duplicate key id %d", k.ID)
 			}
-			k.Token = ""
+			keyIDs[k.ID] = true
 		}
-		if k.Digest == "" {
-			return fmt.Errorf("key %d (%q) must specify digest or token", k.ID, k.Name)
+	}
+	for _, k := range b.Keys {
+		if k.ID != 0 {
+			if keyIDs[k.ID] {
+				return fmt.Errorf("duplicate key id %d", k.ID)
+			}
+			keyIDs[k.ID] = true
 		}
-		if digests[k.Digest] {
-			return fmt.Errorf("duplicate key digest for key %d", k.ID)
+	}
+	var nextKeyID uint = 1
+	allocKeyID := func() uint {
+		for keyIDs[nextKeyID] {
+			nextKeyID++
 		}
-		digests[k.Digest] = true
-		if k.ConnectionIDs == nil {
-			k.ConnectionIDs = []uint{}
+		id := nextKeyID
+		keyIDs[id] = true
+		nextKeyID++
+		return id
+	}
+	digests := make(map[string]bool, len(b.APIKeys)+len(b.Keys))
+	validateKeyList := func(list []BundleKey) error {
+		for i := range list {
+			k := &list[i]
+			if k.ID == 0 {
+				k.ID = allocKeyID()
+			}
+			digest := k.effectiveDigest()
+			if digest == "" {
+				return fmt.Errorf("key %d (%q) must specify token, token_hash, or digest", k.ID, k.Name)
+			}
+			if digests[digest] {
+				return fmt.Errorf("duplicate key token/digest for key %d", k.ID)
+			}
+			digests[digest] = true
+			if k.Token != "" && k.Prefix == "" {
+				k.Prefix = k.effectivePrefix()
+			}
 		}
+		return nil
+	}
+	if err := validateKeyList(b.APIKeys); err != nil {
+		return err
+	}
+	if err := validateKeyList(b.Keys); err != nil {
+		return err
 	}
 
 	for name, raw := range b.StorageProfiles {
@@ -305,6 +438,18 @@ func ValidateBundle(b *ConfigBundle) error {
 	return nil
 }
 
+func newEphemeralAEAD() (cipher.AEAD, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(raw)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
 func newAEAD(masterKey string) (cipher.AEAD, error) {
 	raw, err := base64.StdEncoding.DecodeString(masterKey)
 	if err != nil || len(raw) != 32 {
@@ -315,6 +460,34 @@ func newAEAD(masterKey string) (cipher.AEAD, error) {
 		return nil, err
 	}
 	return cipher.NewGCM(block)
+}
+
+func stripPlaintextTokens(keys []BundleKey) []BundleKey {
+	if len(keys) == 0 {
+		return keys
+	}
+	out := make([]BundleKey, len(keys))
+	for i, k := range keys {
+		if k.Token != "" {
+			k.Digest = Digest(k.Token)
+			k.Prefix = k.effectivePrefix()
+			k.Token = ""
+		}
+		out[i] = k
+	}
+	return out
+}
+
+// MarshalPlaintextBundle validates and formats a ConfigBundle as indented plaintext JSON.
+func MarshalPlaintextBundle(bundle ConfigBundle) ([]byte, error) {
+	if err := ValidateBundle(&bundle); err != nil {
+		return nil, err
+	}
+	raw, err := json.MarshalIndent(bundle, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
 }
 
 // EncryptEnvelope validates and encrypts a ConfigBundle into a JSON EncryptedEnvelope.
@@ -330,6 +503,8 @@ func encryptEnvelopeWithSeal(bundle ConfigBundle, seal cipher.AEAD) ([]byte, err
 	if err := ValidateBundle(&bundle); err != nil {
 		return nil, err
 	}
+	bundle.APIKeys = stripPlaintextTokens(bundle.APIKeys)
+	bundle.Keys = stripPlaintextTokens(bundle.Keys)
 	plain, err := json.Marshal(bundle)
 	if err != nil {
 		return nil, err
@@ -356,6 +531,44 @@ func DecryptEnvelope(data []byte, masterKey string) (ConfigBundle, error) {
 		return ConfigBundle{}, err
 	}
 	return decryptEnvelopeWithSeal(data, seal)
+}
+
+// ParseBundle auto-detects whether data is a plaintext ConfigBundle JSON or a
+// legacy EncryptedEnvelope. masterKey is only required for encrypted envelopes.
+func ParseBundle(data []byte, masterKey string) (ConfigBundle, bool, error) {
+	var masterSeal cipher.AEAD
+	if strings.TrimSpace(masterKey) != "" {
+		var err error
+		masterSeal, err = newAEAD(masterKey)
+		if err != nil {
+			return ConfigBundle{}, false, err
+		}
+	}
+	return parseR2Payload(data, masterSeal)
+}
+
+func parseR2Payload(data []byte, masterSeal cipher.AEAD) (ConfigBundle, bool, error) {
+	var probe struct {
+		Format string `json:"format"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return ConfigBundle{}, false, fmt.Errorf("invalid R2 config JSON: %w", err)
+	}
+	if probe.Format == EnvelopeFormat {
+		if masterSeal == nil {
+			return ConfigBundle{}, true, errors.New("encrypted R2 config envelope requires CONNKIT_MASTER_KEY")
+		}
+		bundle, err := decryptEnvelopeWithSeal(data, masterSeal)
+		return bundle, true, err
+	}
+	var bundle ConfigBundle
+	if err := json.Unmarshal(data, &bundle); err != nil {
+		return ConfigBundle{}, false, fmt.Errorf("invalid plaintext config bundle JSON: %w", err)
+	}
+	if err := ValidateBundle(&bundle); err != nil {
+		return ConfigBundle{}, false, err
+	}
+	return bundle, false, nil
 }
 
 func decryptEnvelopeWithSeal(data []byte, seal cipher.AEAD) (ConfigBundle, error) {
@@ -457,35 +670,41 @@ func (c *s3R2Client) PutObject(ctx context.Context, bucket, key string, body []b
 }
 
 type r2Snapshot struct {
-	bundle        ConfigBundle
-	keysByDigest  map[string]Key
-	connsByID     map[uint]Connection
-	connsOrdered  []Connection
-	proxiesByID   map[uint]Proxy
-	settingsByKey map[string]Setting
+	bundle          ConfigBundle
+	keysByDigest    map[string]Key
+	wildcardDigests map[string]bool
+	connsByID       map[uint]Connection
+	connsOrdered    []Connection
+	proxiesByID     map[uint]Proxy
+	settingsByKey   map[string]Setting
 }
 
 type r2Backend struct {
-	client    R2ObjectClient
-	bucket    string
-	key       string
-	ttl       time.Duration
-	seal      cipher.AEAD
-	now       func() time.Time
+	client     R2ObjectClient
+	bucket     string
+	key        string
+	ttl        time.Duration
+	seal       cipher.AEAD
+	masterSeal cipher.AEAD
+	now        func() time.Time
 
-	mu        sync.RWMutex
-	snap      *r2Snapshot
-	etag      string
-	lastCheck time.Time
-	files     map[string]File
-	calls     map[uint]Call
-	nextCall  uint
+	mu          sync.RWMutex
+	snap        *r2Snapshot
+	isEncrypted bool
+	etag        string
+	lastCheck   time.Time
+	files       map[string]File
+	calls       map[uint]Call
+	colabLeases map[string]ColabLease
+	nextCall    uint
 
 	refreshMu sync.Mutex
 	oauthMu   sync.Mutex
 }
 
 // OpenR2 initializes a stateless R2-backed Store with in-memory ETag/TTL caching.
+// masterKey is optional when the R2 object is plaintext JSON; it is required only
+// for legacy encrypted envelopes.
 func OpenR2(cfg R2Config, masterKey string) (*Store, error) {
 	client, err := NewR2Client(cfg)
 	if err != nil {
@@ -496,19 +715,34 @@ func OpenR2(cfg R2Config, masterKey string) (*Store, error) {
 
 // OpenR2WithClient initializes an R2-backed Store using a provided R2ObjectClient.
 func OpenR2WithClient(client R2ObjectClient, bucket, key string, ttl time.Duration, masterKey string) (*Store, error) {
-	seal, err := newAEAD(masterKey)
-	if err != nil {
-		return nil, err
+	var (
+		seal       cipher.AEAD
+		masterSeal cipher.AEAD
+		err        error
+	)
+	if strings.TrimSpace(masterKey) != "" {
+		masterSeal, err = newAEAD(masterKey)
+		if err != nil {
+			return nil, err
+		}
+		seal = masterSeal
+	} else {
+		seal, err = newEphemeralAEAD()
+		if err != nil {
+			return nil, err
+		}
 	}
 	b := &r2Backend{
-		client: client,
-		bucket: bucket,
-		key:    key,
-		ttl:    ttl,
-		seal:   seal,
-		now:    time.Now,
-		files:  make(map[string]File),
-		calls:  make(map[uint]Call),
+		client:      client,
+		bucket:      bucket,
+		key:         key,
+		ttl:         ttl,
+		seal:        seal,
+		masterSeal:  masterSeal,
+		now:         time.Now,
+		files:       make(map[string]File),
+		calls:       make(map[uint]Call),
+		colabLeases: make(map[string]ColabLease),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -520,26 +754,33 @@ func OpenR2WithClient(client R2ObjectClient, bucket, key string, ttl time.Durati
 
 func (b *r2Backend) buildSnapshot(bundle ConfigBundle) (*r2Snapshot, error) {
 	s := &Store{seal: b.seal}
+	allKeys := bundle.AllKeys()
 	snap := &r2Snapshot{
-		bundle:        bundle,
-		keysByDigest:  make(map[string]Key, len(bundle.Keys)),
-		connsByID:     make(map[uint]Connection, len(bundle.Connections)),
-		connsOrdered:  make([]Connection, 0, len(bundle.Connections)),
-		proxiesByID:   make(map[uint]Proxy, len(bundle.Proxies)),
-		settingsByKey: make(map[string]Setting),
+		bundle:          bundle,
+		keysByDigest:    make(map[string]Key, len(allKeys)),
+		wildcardDigests: make(map[string]bool),
+		connsByID:       make(map[uint]Connection, len(bundle.Connections)),
+		connsOrdered:    make([]Connection, 0, len(bundle.Connections)),
+		proxiesByID:     make(map[uint]Proxy, len(bundle.Proxies)),
+		settingsByKey:   make(map[string]Setting),
 	}
-	for _, bk := range bundle.Keys {
+	for _, bk := range allKeys {
+		digest := bk.effectiveDigest()
+		wildcard, ids := bk.effectiveAccess()
 		k := Key{
 			ID:            bk.ID,
 			Name:          bk.Name,
-			Digest:        bk.Digest,
-			Prefix:        bk.Prefix,
-			Enabled:       bk.Enabled,
-			ConnectionIDs: append([]uint(nil), bk.ConnectionIDs...),
+			Digest:        digest,
+			Prefix:        bk.effectivePrefix(),
+			Enabled:       bk.IsEnabled(),
+			ConnectionIDs: ids,
 			ExpiresAt:     bk.ExpiresAt,
 			CreatedAt:     bk.CreatedAt,
 		}
 		snap.keysByDigest[k.Digest] = k
+		if wildcard {
+			snap.wildcardDigests[k.Digest] = true
+		}
 	}
 	for _, bp := range bundle.Proxies {
 		secret, err := s.Encrypt(bp.Settings)
@@ -563,6 +804,7 @@ func (b *r2Backend) buildSnapshot(bundle ConfigBundle) (*r2Snapshot, error) {
 			return nil, fmt.Errorf("encrypt connection %d: %w", bc.ID, err)
 		}
 		c := Connection{
+			Group:          bc.Group,
 			ID:             bc.ID,
 			Name:           bc.Name,
 			Type:           bc.Type,
@@ -633,7 +875,7 @@ func (b *r2Backend) refresh(ctx context.Context) (bool, string, error) {
 	if err != nil {
 		return false, currentETag, err
 	}
-	bundle, err := decryptEnvelopeWithSeal(body, b.seal)
+	bundle, isEncrypted, err := parseR2Payload(body, b.masterSeal)
 	if err != nil {
 		return false, currentETag, err
 	}
@@ -643,6 +885,7 @@ func (b *r2Backend) refresh(ctx context.Context) (bool, string, error) {
 	}
 	b.mu.Lock()
 	b.snap = snap
+	b.isEncrypted = isEncrypted
 	b.etag = etag
 	b.lastCheck = b.now()
 	b.mu.Unlock()
@@ -712,10 +955,19 @@ func (b *r2Backend) persistSetting(ctx context.Context, name, secret string) err
 		}
 	}
 	bundleCopy := b.snap.bundle
+	isEncrypted := b.isEncrypted
 	b.mu.Unlock()
 
 	// Best-effort write-through to R2 (so rotated OAuth tokens survive restarts).
-	payload, err := encryptEnvelopeWithSeal(bundleCopy, b.seal)
+	var (
+		payload []byte
+		err     error
+	)
+	if isEncrypted && b.masterSeal != nil {
+		payload, err = encryptEnvelopeWithSeal(bundleCopy, b.masterSeal)
+	} else {
+		payload, err = MarshalPlaintextBundle(bundleCopy)
+	}
 	if err != nil {
 		return err
 	}
@@ -765,7 +1017,7 @@ func (s *Store) ExportBundle(ctx context.Context) (ConfigBundle, error) {
 	bundle := ConfigBundle{
 		Version:         BundleVersion,
 		ExportedAt:      time.Now().UTC(),
-		Keys:            make([]BundleKey, 0, len(keys)),
+		APIKeys:         make([]BundleKey, 0, len(keys)),
 		Proxies:         make([]BundleProxy, 0, len(proxies)),
 		Connections:     make([]BundleConnection, 0, len(conns)),
 		StorageProfiles: make(map[string]json.RawMessage),
@@ -776,12 +1028,13 @@ func (s *Store) ExportBundle(ctx context.Context) (ConfigBundle, error) {
 		if ids == nil {
 			ids = []uint{}
 		}
-		bundle.Keys = append(bundle.Keys, BundleKey{
+		enabled := k.Enabled
+		bundle.APIKeys = append(bundle.APIKeys, BundleKey{
 			ID:            k.ID,
 			Name:          k.Name,
-			Digest:        k.Digest,
+			TokenHash:     k.Digest,
 			Prefix:        k.Prefix,
-			Enabled:       k.Enabled,
+			Enabled:       &enabled,
 			ConnectionIDs: ids,
 			ExpiresAt:     k.ExpiresAt,
 			CreatedAt:     k.CreatedAt,
@@ -808,6 +1061,7 @@ func (s *Store) ExportBundle(ctx context.Context) (ConfigBundle, error) {
 			return ConfigBundle{}, fmt.Errorf("decrypt connection %d: %w", c.ID, err)
 		}
 		bundle.Connections = append(bundle.Connections, BundleConnection{
+			Group:          c.Group,
 			ID:             c.ID,
 			Name:           c.Name,
 			Type:           c.Type,
