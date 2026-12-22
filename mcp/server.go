@@ -56,12 +56,17 @@ func NewWithOperations(s *store.Store, anonymous bool, cidrs []netip.Prefix, ori
 			out, err := fileService.ArchiveStatus(ctx, actor, in.ID)
 			return nil, out, err
 		})
+		sdk.AddTool(server, &sdk.Tool{Name: "files_site_sync_status", Description: "Read the status and statistics of an asynchronous static site sync submitted to /mcp/site-sync."}, func(ctx context.Context, _ *sdk.CallToolRequest, in siteSyncStatusInput) (*sdk.CallToolResult, any, error) {
+			out, err := fileService.SiteSyncStatus(ctx, actor, in.TaskID)
+			return nil, out, err
+		})
 		sdk.AddTool(server, &sdk.Tool{Name: "files_storage_profiles", Description: "List configured S3/R2 storage profiles without credentials."}, func(ctx context.Context, _ *sdk.CallToolRequest, _ struct{}) (*sdk.CallToolResult, any, error) {
 			out, err := fileService.ListProfiles(ctx)
 			return nil, out, err
 		})
 		caller, _, _ := net.SplitHostPort(r.RemoteAddr)
 		registerOperations(server, s, token, anonymous, caller, ops)
+		registerColab(server, ops, operations.Actor{Token: token, Anonymous: anonymous, Caller: caller})
 		return server
 	}, &sdk.StreamableHTTPOptions{Stateless: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +78,12 @@ func NewWithOperations(s *store.Store, anonymous bool, cidrs []netip.Prefix, ori
 			_, _ = w.Write([]byte("ok\n"))
 			return
 		}
-		if r.URL.Path != "/mcp" && r.URL.Path != "/mcp/upload" && r.URL.Path != "/mcp/reload" && !strings.HasPrefix(r.URL.Path, "/mcp/upload-tasks/") {
+		if r.URL.Path != "/mcp" &&
+			r.URL.Path != "/mcp/upload" &&
+			r.URL.Path != "/mcp/reload" &&
+			!strings.HasPrefix(r.URL.Path, "/mcp/upload-tasks/") &&
+			r.URL.Path != "/mcp/site-sync" &&
+			!strings.HasPrefix(r.URL.Path, "/mcp/site-sync-tasks/") {
 			http.NotFound(w, r)
 			return
 		}
@@ -179,6 +189,53 @@ func NewWithOperations(s *store.Store, anonymous bool, cidrs []netip.Prefix, ori
 			_ = json.NewEncoder(w).Encode(task)
 			return
 		}
+		if r.URL.Path == "/mcp/site-sync" {
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			prune, err := parseOptionalBool(r.URL.Query().Get("prune"))
+			if err != nil {
+				http.Error(w, "invalid prune query parameter", http.StatusBadRequest)
+				return
+			}
+			stripRoot, err := parseOptionalBool(r.URL.Query().Get("strip_root"))
+			if err != nil {
+				http.Error(w, "invalid strip_root query parameter", http.StatusBadRequest)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, files.MaxSiteSyncZipBytes+1)
+			actor := files.Actor{Token: strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), Anonymous: anonymous}
+			task, err := fileService.StartSiteSync(r.Context(), actor, files.SiteSyncOptions{
+				Profile:   r.URL.Query().Get("profile"),
+				Prune:     prune,
+				StripRoot: stripRoot,
+			}, r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(task)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/mcp/site-sync-tasks/") {
+			if r.Method != http.MethodGet {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			id := strings.TrimPrefix(r.URL.Path, "/mcp/site-sync-tasks/")
+			actor := files.Actor{Token: strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), Anonymous: anonymous}
+			task, err := fileService.SiteSyncStatus(r.Context(), actor, id)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(task)
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 		defer cancel()
 		r = r.WithContext(ctx)
@@ -195,6 +252,21 @@ func contains(values []string, value string) bool {
 	return false
 }
 
+func parseOptionalBool(value string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "false", "0":
+		return false, nil
+	case "true", "1":
+		return true, nil
+	default:
+		return false, errors.New("invalid boolean")
+	}
+}
+
 type fileInput struct {
 	ID string `json:"id"`
+}
+
+type siteSyncStatusInput struct {
+	TaskID string `json:"task_id"`
 }

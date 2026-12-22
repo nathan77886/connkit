@@ -39,8 +39,19 @@ type Key struct {
 	CreatedAt     time.Time  `json:"created_at"`
 }
 
+const Colab = "colab"
+
+// ColabLease survives MCP restarts. Runtime proxy tokens are never stored here.
+type ColabLease struct {
+	ConnectionID uint   `gorm:"primaryKey;autoIncrement:false"`
+	Endpoint     string `gorm:"primaryKey"`
+	Owner        string
+	ExpiresAt    time.Time `gorm:"index"`
+}
+
 // Connection stores metadata separately from encrypted protocol settings.
 type Connection struct {
+	Group          string    `json:"group,omitempty" gorm:"column:group_name"`
 	ID             uint      `json:"id"`
 	Name           string    `json:"name"`
 	Type           string    `json:"type"`
@@ -160,7 +171,7 @@ func OpenDatabase(driver, source, masterKey string, migrate bool) (*Store, error
 		_ = sqlDB.Close()
 		return nil, errors.New("configuration database connection/authentication failed")
 	}
-	models := []any{&Key{}, &Connection{}, &Proxy{}, &Session{}, &Setting{}, &File{}, &Call{}}
+	models := []any{&Key{}, &Connection{}, &Proxy{}, &Session{}, &Setting{}, &File{}, &Call{}, &ColabLease{}}
 	if migrate {
 		if err = db.WithContext(ctx).AutoMigrate(models...); err != nil {
 			_ = sqlDB.Close()

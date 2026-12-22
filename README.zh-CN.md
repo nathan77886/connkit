@@ -43,12 +43,13 @@ ConnKit 通过一个管理控制台集中管理系统连接、凭据和出站代
 - **Redis：** Key 扫描、数据访问及授权命令调用。
 - **MySQL / PostgreSQL：** 通过原生数据库驱动查看表结构、执行参数化 SQL 查询及授权写入。
 - **SQLite：** 访问在 ConnKit 服务端登记的数据库文件。
+- **Google Colab** — 新建 `colab` 连接后，可以通过 Google OAuth 复制粘贴验证码，或导入 `authorized_user` ADC JSON。使用代理时需支持 HTTPS 和 WebSocket 升级。用 `colab_usage` 查看计算单元，再用 `colab_run(connection_id, code, …)` 执行单次任务并自动释放虚拟机。请核对返回的 `terminated`。长期会话默认 60 分钟到期。详见[授权、计费风险及九个工具签名](docs/protocols.md#google-colab)。
 - **Cloudflare MCP：** 在后台通过浏览器登录官方 MCP 并授权，加密保存和续期凭据，通过登记的连接调用工具。详见[协议文档](docs/protocols.md#cloudflare-official-mcp-browser-oauth)。
 - **HTTPS：** 调用已配置的 API 地址，使用连接级认证、请求头和 TLS 设置。
 
-### 文件上传
+### 文件上传与静态站点同步
 
-配置私有的 S3 兼容存储桶，通过临时 PUT 地址直接上传文件，再由授权的 SSH 目标通过临时 GET 地址下载。存储密钥保留在服务端；目标文件经过校验，不覆盖已有文件。配置、CORS、目标环境要求和 MCP 工具见[文件传输说明](docs/file-transfers.md)（英文）。
+支持配置多组 S3/R2 存储 Profile（可配置子前缀或留空同步到桶根目录）：既可通过临时 PUT/GET 地址经 S3 中转向 SSH 目标安全投递文件，也可通过 `POST /mcp/site-sync` 流式上传 ZIP 包实现两阶段增量静态站点发布（无需向开发机下发 R2 凭据）。配置、CORS、HTTP 接口与 MCP 工具见[文件传输说明](docs/file-transfers.md)（英文）。
 
 ### 出站代理
 

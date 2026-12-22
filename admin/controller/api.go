@@ -2,10 +2,12 @@
 package controller
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"github.com/kataras/iris/v12"
 	"github.com/nathan77886/connkit/internal/cloudflaremcp"
+	"github.com/nathan77886/connkit/internal/colab"
 	"github.com/nathan77886/connkit/internal/files"
 	"github.com/nathan77886/connkit/internal/store"
 	"golang.org/x/crypto/bcrypt"
@@ -200,13 +202,14 @@ func (a *API) SaveConnection(ctx iris.Context) {
 	defer a.configMu.Unlock()
 	var in struct {
 		Name           string          `json:"name"`
+		Group          string          `json:"group"`
 		Type           string          `json:"type"`
 		ProxyID        *uint           `json:"proxy_id"`
 		Enabled        bool            `json:"enabled"`
 		AllowAnonymous bool            `json:"allow_anonymous"`
 		Settings       json.RawMessage `json:"settings"`
 	}
-	if ctx.ReadJSON(&in) != nil || strings.TrimSpace(in.Name) == "" || !contains([]string{"ssh", "k8s", "argo", "rdp", "mongodb", "redis", "mysql", "postgres", "sqlite", "https", "onepanel", "cloudflare_mcp"}, in.Type) {
+	if ctx.ReadJSON(&in) != nil || strings.TrimSpace(in.Name) == "" || !contains([]string{"ssh", "k8s", "argo", "rdp", "mongodb", "redis", "mysql", "postgres", "sqlite", "https", "onepanel", "cloudflare_mcp", store.Colab}, in.Type) {
 		fail(ctx, 400, "valid connection name and type required")
 		return
 	}
@@ -215,6 +218,13 @@ func (a *API) SaveConnection(ctx iris.Context) {
 	if id != 0 && a.db(ctx).First(&out, id).Error != nil {
 		fail(ctx, 404, "connection not found")
 		return
+	}
+	if id != 0 && out.Type != in.Type && (out.Type == store.Colab || in.Type == store.Colab) {
+		fail(ctx, 400, "create a separate Colab connection")
+		return
+	}
+	if in.Type == store.Colab && id == 0 && len(in.Settings) == 0 {
+		in.Settings = json.RawMessage("{}")
 	}
 	if id != 0 && out.Type != in.Type && out.Type == "cloudflare_mcp" {
 		fail(ctx, 400, "create a separate connection when changing Cloudflare MCP authentication type")
@@ -236,11 +246,30 @@ func (a *API) SaveConnection(ctx iris.Context) {
 	out.ProxyID = in.ProxyID
 	out.Enabled = in.Enabled
 	out.AllowAnonymous = in.AllowAnonymous
+	out.Group = strings.TrimSpace(in.Group)
 	if len(in.Settings) > 0 {
 		settings, err := withoutLegacyPermissions(in.Settings)
 		if err != nil {
 			fail(ctx, 400, "invalid settings")
 			return
+		}
+		if in.Type == store.Colab {
+			var cfg colab.Settings
+			decoder := json.NewDecoder(bytes.NewReader(settings))
+			decoder.DisallowUnknownFields()
+			if decoder.Decode(&cfg) != nil {
+				fail(ctx, 400, "invalid Colab settings")
+				return
+			}
+			if err := cfg.Validate(); err != nil {
+				fail(ctx, 400, err.Error())
+				return
+			}
+			settings, err = json.Marshal(cfg)
+			if err != nil {
+				fail(ctx, 400, "invalid Colab settings")
+				return
+			}
 		}
 		secret, err := a.s.Encrypt(settings)
 		if err != nil {
@@ -279,6 +308,12 @@ func (a *API) DeleteConnection(ctx iris.Context) {
 		}
 		txStore := *a.s
 		txStore.DB = tx
+		if err := (colab.Service{Store: &txStore}).Clear(ctx.Request().Context(), id); err != nil {
+			return err
+		}
+		if err := tx.Where("connection_id = ?", id).Delete(&store.ColabLease{}).Error; err != nil {
+			return err
+		}
 		return (&cloudflaremcp.Service{Store: &txStore}).Disconnect(ctx.Request().Context(), id)
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {

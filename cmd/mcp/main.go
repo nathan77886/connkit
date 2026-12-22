@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nathan77886/connkit/internal/colab"
 	"github.com/nathan77886/connkit/internal/config"
 	"github.com/nathan77886/connkit/internal/operations"
 	"github.com/nathan77886/connkit/internal/store"
@@ -62,6 +63,8 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	stopReaper := (colab.Service{Store: s}).StartReaper(ctx)
+	defer stopReaper()
 	failures := make(chan error, len(servers))
 	for _, server := range servers {
 		go func() { log.Printf("MCP listening on %s", server.Addr); failures <- server.ListenAndServe() }()

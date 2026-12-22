@@ -105,6 +105,66 @@ MCP tool calls use the connection's saved OAuth grant without additional write/e
 Tool discovery proves MCP authentication only. After authorization, inspect the actual visible zones and R2 accounts through the official tools and confirm `coinpaas.com` and the intended account. Do not change DNS, R2 bindings or application configuration merely to test permissions. Existing HTTPS Token connections remain separate and are not converted or overwritten.
 
 
+## Google Colab
+
+Create an enabled `colab` connection, optionally choose its group and proxy, then select **Authorize**. The native Go client follows the Colab CLI 0.8.1 session protocol and needs no local Python, Google CLI or custom Google Cloud project. Admin must migrate the configuration database before the new MCP binary starts.
+
+```json
+{"name":"Compute","type":"colab","group":"ML","enabled":true,"allow_anonymous":false,"settings":{"default_accelerator":"NONE","default_high_mem":false,"max_session_ttl_minutes":60}}
+```
+
+Use the following authorization options in Admin or its authenticated API. Paths below are relative to `/api/v1/connections/{id}/colab`. The same authorization routes are available under `/api/connections/{id}/colab`.
+
+- **Google OAuth** — `POST /oauth/start` returns `authorization_url` and `state`. Open the Google link in a browser, approve the scopes and copy the verification code from `https://sdk.cloud.google.com/applicationdefaultauthcode.html`. Submit `{"state":"…","code":"…"}` to `POST /oauth/exchange` in the same Admin session. The one-use S256 PKCE flow expires after ten minutes. Restart it after editing the connection.
+- **Import Google ADC** — paste the complete `authorized_user` object from `~/.config/gcloud/application_default_credentials.json` or send it directly to `POST /credentials/import`. Include `type`, `client_id`, `client_secret`, `refresh_token` and optionally `quota_project_id`. Service account keys are unsupported. Import validates the structure locally. Use **Test** to verify token refresh and account access. Existing ADC may lack Colab scopes. To issue ADC with the same four scopes as the browser flow, run the following on the administrator's workstation.
+
+```sh
+gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/colaboratory
+```
+
+Neither flow needs Drive access. `GET /status` returns the authorization and refresh flags, optional `expiry` and `account_email`, and non-secret settings. `DELETE /credentials` clears local credentials and pending authorization. Revoke the application in the Google account to withdraw the upstream grant. Credentials and pending flows are encrypted in the shared store. Refresh is serialized across processes and rotated tokens are saved. Never paste ADC or verification codes into MCP.
+
+The Admin browser needs access to Google sign-in. Allow outbound TLS on port 443 through the selected route for `oauth2.googleapis.com`, `colab.research.google.com` and assigned runtime hosts under `*.googleusercontent.com` and `*.colab.dev`, including WebSocket upgrades. ConnKit refuses redirects and proxy failures without direct fallback. Only Google control requests receive the OAuth bearer token. Runtime proxy credentials stay server-side. `connection_test` reads `/tun/m/ccu-info`, so a passing test confirms usage access. Verify accelerator availability and execution separately.
+
+### Colab tools
+
+Both MCP listeners use the same tools and recheck connection grants on every call. All signatures below require `connection_id`. Square brackets denote optional fields. Treat access as permission to spend Compute Units, run arbitrary code and manage account runtimes. Use a dedicated account and restrict key and anonymous grants. Managed sessions are bound to their creating key or anonymous peer IP and connection. Other existing account assignments can also be accessed through the connection. Audit records store call metadata only.
+
+| Tool | Arguments after `connection_id` | Result |
+| --- | --- | --- |
+| `colab_usage` | — | `currentBalance`, `consumptionRateHourly`, `assignmentsCount`, optional `eligibleAccelerators` |
+| `colab_sessions` | — | Active `session_id` values (endpoint IDs), accelerator and managed expiry |
+| `colab_run` | `code[, gpu, tpu, high_mem, env, files, fetch_files, timeout_seconds]` | Execution, fetched files, `duration_ms`, `session_id` and `terminated` |
+| `colab_session_create` | `[gpu, tpu, high_mem, ttl_minutes]` | `session_id`, accelerator, `expires_at` |
+| `colab_session_stop` | `session_id` | Releases VM and discards runtime files |
+| `colab_exec` | `session_id, code[, timeout_seconds]` | Runs Python or `!command` in the current kernel, creating one if needed |
+| `colab_file_list` | `session_id[, path]` | Up to 1,000 directory entries, root by default |
+| `colab_file_read` | `session_id, path` | Base64 file |
+| `colab_file_write` | `session_id, path, content[, format]` | Creates or replaces a file, `text` by default or `base64` |
+
+Choose either `gpu` (`T4`, `L4`, `G4`, `A100`, `H100` or `NONE` for CPU) or `tpu` (`V5E1` or `V6E1`). Omit both to use `default_accelerator`, empty or `NONE` by default. `high_mem` overrides the saved default. L4 and TPUs have a single memory shape. Timeouts cover the whole operation, default to 120 seconds and are bounded by 240 seconds and the connection lifetime. An execution timeout can leave code running on a persistent VM.
+
+Prefer `colab_run` for a single job. For example, pass these arguments to compute a result on a fresh VM and download it before teardown.
+
+```json
+{
+  "connection_id": 42,
+  "gpu": "T4",
+  "env": {"SCALE":"3"},
+  "files": [{"path":"input.txt","content":"14"}],
+  "code": "from pathlib import Path\nimport os\nn = int(Path('input.txt').read_text()) * int(os.environ['SCALE'])\nPath('out.txt').write_text(str(n))\nprint(n)",
+  "fetch_files": ["out.txt"],
+  "timeout_seconds": 120
+}
+```
+
+Execution returns `stdout`, `stderr`, `result` (text/plain) and, on script failure, `error_name`, `error_value` and `traceback`. Output text shares a 96 KiB budget with a `truncated` indicator. Each file is limited to 256 KiB. A job accepts 16 inputs and 16 outputs at most, with 256 KiB total decoded in each direction. Use runtime-relative paths without traversal. The 1 MiB MCP result limit still applies.
+
+After allocation, `colab_run` attempts release even on errors and cancellation with a separate 20-second timeout. Inspect `terminated`, `failure` and `cleanup_error`. If release fails or the allocation outcome is unknown, check `colab_sessions` and stop the runtime manually before submitting another job. A lost assignment response triggers one lookup by notebook hash without repeating the allocation.
+
+Persistent sessions default to the connection's `max_session_ttl_minutes` (60, configurable from 1 to 720). `ttl_minutes` can shorten the lifetime. MCP checks persisted expirations on startup and every 15 seconds and retries failed releases. **Stop sessions before clearing credentials, switching accounts or deleting the connection.** Automatic release depends on MCP running, valid authorization and a working route. Verify active assignments in Colab if these are unavailable. Google may also reclaim runtimes earlier.
+
+
 ## 1Panel v2
 
 The `onepanel` connection type uses a registered panel origin, credentials and proxy route. This is the panel HTTP API/WebSocket protocol, independent of the server's SSH credentials.

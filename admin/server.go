@@ -45,6 +45,14 @@ func New(s *store.Store, username, password string) (*iris.Application, error) {
 	secured.Post("/connections/{id:uint}/oauth/login", api.CloudflareLogin)
 	secured.Post("/connections/{id:uint}/oauth/callback", api.CloudflareCallback)
 	secured.Delete("/connections/{id:uint}/oauth", api.CloudflareDisconnect)
+	for _, group := range []iris.Party{secured, app.Party("/api", api.Authenticate)} {
+		colab := group.Party("/connections/{id:uint}/colab")
+		colab.Get("/status", api.Colab("status"))
+		colab.Post("/oauth/start", api.Colab("start"))
+		colab.Post("/oauth/exchange", api.Colab("exchange"))
+		colab.Post("/credentials/import", api.Colab("import"))
+		colab.Delete("/credentials", api.Colab("clear"))
+	}
 	secured.Get("/connections", api.ListConnections)
 	secured.Post("/connections", api.SaveConnection)
 	secured.Put("/connections/{id:uint}", api.SaveConnection)
