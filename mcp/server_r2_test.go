@@ -190,3 +190,21 @@ func TestMCPServerWithR2BackendAndHotReload(t *testing.T) {
 		t.Fatalf("Ping: %v", err)
 	}
 }
+
+func TestRedactURICredentialsAndAuditSummary(t *testing.T) {
+	got := redactURICredentials("error on mongodb+srv://atlasuser:MyPass123@cluster0.example.mongodb.net/xiantu")
+	if strings.Contains(got, "MyPass123") || strings.Contains(got, "atlasuser") {
+		t.Fatalf("URI credentials leaked: %s", got)
+	}
+	if !strings.Contains(got, "mongodb+srv://[REDACTED]@cluster0.example.mongodb.net/xiantu") {
+		t.Fatalf("unexpected redacted output: %s", got)
+	}
+
+	summary := summarizeArgs(json.RawMessage(`{"connection_id":1,"filter":"mongodb://u:p@host:27017/db","password":"secret"}`))
+	if summary["password"] != "[REDACTED]" {
+		t.Fatalf("password not redacted: %#v", summary)
+	}
+	if filter, _ := summary["filter"].(string); strings.Contains(filter, "u:p") {
+		t.Fatalf("URI credentials in args not redacted: %q", filter)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -148,7 +149,7 @@ func registerOperations(server *sdk.Server, s *store.Store, token string, anonym
 					ConnectionID: in.ConnectionID,
 					Status:       status,
 					DurationMS:   durationMS,
-					Error:        errMsg,
+					Error:        redactURICredentials(errMsg),
 					ArgsSummary:  summarizeArgs(params.Arguments),
 				})
 			}
@@ -265,6 +266,12 @@ func emitR2AuditLog(entry r2AuditEntry) {
 	}
 }
 
+var uriCredPattern = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^/@\s]+)@`)
+
+func redactURICredentials(s string) string {
+	return uriCredPattern.ReplaceAllString(s, "${1}[REDACTED]@")
+}
+
 func truncateString(s string, max int) string {
 	s = strings.TrimSpace(s)
 	if len(s) <= max {
@@ -346,7 +353,7 @@ func sanitizeValue(v any, depth int) any {
 	case nil, bool, float64:
 		return x
 	case string:
-		return truncateString(x, 120)
+		return truncateString(redactURICredentials(x), 120)
 	case []any:
 		if len(x) > 8 {
 			return "[items:" + strconv.Itoa(len(x)) + "]"

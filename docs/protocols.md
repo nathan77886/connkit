@@ -206,11 +206,23 @@ Standalone Redis is supported. Cluster/Sentinel discovery and streaming commands
 
 ## MongoDB
 
+Direct Atlas (`mongodb+srv://`, TLS enabled by default):
+
 ```json
-{"uri":"mongodb://mongo.example.net:27017/?authSource=admin","database":"app","username":"agent","password":"replace-me","tls":true}
+{"uri":"mongodb+srv://agent:replace-me@cluster0.example.mongodb.net/app?retryWrites=true&w=majority","database":"app","timeout_seconds":30}
 ```
 
-Use `mongodb://`; `mongodb+srv://` is rejected until DNS discovery routing is implemented. Credentials can be included in the encrypted URI. When using separate `username`/`password`, the configured `database` is used as the authentication source; use URI credentials for a separate authSource. Native topology node connections all use the route dialer. Invalid-certificate/hostname TLS options are rejected. Driver read and write retries are disabled.
+Standard URI or `host`/`port` (also supports `srv: true` for direct SRV discovery):
+
+```json
+{"uri":"mongodb://mongo.example.net:27017/?authSource=admin","database":"app","username":"agent","password":"replace-me","auth_source":"admin","tls":true}
+```
+
+```json
+{"host":"mongo.example.net","port":27017,"database":"app","username":"agent","password":"replace-me","auth_source":"admin","tls":true}
+```
+
+Direct connections (`proxy_id` unset) support both `mongodb://` and `mongodb+srv://` (including MongoDB Atlas with system root CAs and TLS 1.2+). Proxied connections (`proxy_id` set) require `mongodb://` with explicit hosts because SRV/TXT DNS discovery does not route through proxies. Credentials can be included in the encrypted URI or supplied via separate `username`/`password` (with optional `auth_source`, defaulting to URI `authSource`, then `database`, then `admin`). Explicit `database` overrides any database path in the URI; `connection_test` can ping without a default database, while collection/document operations require a database. Optional `ca_pem`, `client_cert_pem`, and `client_key_pem` support custom CAs and client certificates; URI TLS file path options and invalid-certificate/hostname TLS options are rejected. Native topology node connections all use the route dialer. Driver read and write retries are disabled.
 
 Tools: `mongo_collections`, `mongo_find`, `mongo_count`, `mongo_aggregate`, `mongo_insert`, `mongo_update`, `mongo_delete`.
 

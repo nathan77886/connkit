@@ -81,6 +81,8 @@ type Settings struct {
 	Username          string             `json:"username"`
 	Password          string             `json:"password"`
 	Database          string             `json:"database"`
+	AuthSource        string             `json:"auth_source,omitempty"`
+	SRV               bool               `json:"srv,omitempty"`
 	Path              string             `json:"path"`
 	TLS               bool               `json:"tls"`
 	CA                string             `json:"ca_pem"`
