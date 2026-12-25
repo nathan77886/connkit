@@ -85,6 +85,7 @@ type Settings struct {
 	SRV               bool               `json:"srv,omitempty"`
 	Path              string             `json:"path"`
 	TLS               bool               `json:"tls"`
+	SSLMode           string             `json:"ssl_mode,omitempty"`
 	CA                string             `json:"ca_pem"`
 	ClientCert        string             `json:"client_cert_pem"`
 	ClientKey         string             `json:"client_key_pem"`

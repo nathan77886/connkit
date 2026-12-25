@@ -45,6 +45,68 @@ func tlsConfig(cfg Settings, host string) (*tls.Config, error) {
 	return t, nil
 }
 
+func resolvePostgresTLS(cfg Settings) (string, *tls.Config, error) {
+	mode := strings.ToLower(strings.TrimSpace(cfg.SSLMode))
+	if mode == "" {
+		if cfg.TLS {
+			mode = "verify-full"
+		} else {
+			mode = "disable"
+		}
+	}
+	switch mode {
+	case "disable":
+		return "disable", nil, nil
+	case "require":
+		tc := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
+		if cfg.ClientCert != "" || cfg.ClientKey != "" {
+			cert, err := tls.X509KeyPair([]byte(cfg.ClientCert), []byte(cfg.ClientKey))
+			if err != nil {
+				return "", nil, errors.New("invalid client certificate")
+			}
+			tc.Certificates = []tls.Certificate{cert}
+		}
+		return "require", tc, nil
+	case "verify-ca":
+		tc, err := tlsConfig(cfg, "")
+		if err != nil {
+			return "", nil, err
+		}
+		tc.InsecureSkipVerify = true
+		tc.VerifyPeerCertificate = func(certificates [][]byte, _ [][]*x509.Certificate) error {
+			if len(certificates) == 0 {
+				return errors.New("server presented no certificate")
+			}
+			certs := make([]*x509.Certificate, len(certificates))
+			for i, asn1Data := range certificates {
+				cert, parseErr := x509.ParseCertificate(asn1Data)
+				if parseErr != nil {
+					return errors.New("failed to parse server certificate")
+				}
+				certs[i] = cert
+			}
+			opts := x509.VerifyOptions{
+				Roots:         tc.RootCAs,
+				Intermediates: x509.NewCertPool(),
+			}
+			for _, cert := range certs[1:] {
+				opts.Intermediates.AddCert(cert)
+			}
+			_, verifyErr := certs[0].Verify(opts)
+			return verifyErr
+		}
+		return "verify-ca", tc, nil
+	case "verify-full":
+		tc, err := tlsConfig(cfg, cfg.Host)
+		if err != nil {
+			return "", nil, err
+		}
+		return "verify-full", tc, nil
+	default:
+		return "", nil, errors.New("unsupported PostgreSQL ssl_mode; use disable, require, verify-ca, or verify-full")
+	}
+}
+
 func (s *Service) openSQL(ctx context.Context, c store.Connection, cfg Settings) (*sql.DB, error) {
 	dial := func(dialCtx context.Context, _ string, addr string) (net.Conn, error) {
 		return (&route.Dialer{Store: s.Store}).DialForOperation(ctx, dialCtx, c.ProxyID, addr)
@@ -109,11 +171,12 @@ func (s *Service) openSQL(ctx context.Context, c store.Connection, cfg Settings)
 		if err != nil {
 			return nil, err
 		}
-		u := url.URL{Scheme: "postgres", Host: addr, User: url.UserPassword(cfg.Username, cfg.Password), Path: "/" + cfg.Database}
-		q := url.Values{"sslmode": {"disable"}}
-		if cfg.TLS {
-			q.Set("sslmode", "verify-full")
+		sslMode, pgTLS, err := resolvePostgresTLS(cfg)
+		if err != nil {
+			return nil, err
 		}
+		u := url.URL{Scheme: "postgres", Host: addr, User: url.UserPassword(cfg.Username, cfg.Password), Path: "/" + cfg.Database}
+		q := url.Values{"sslmode": {sslMode}}
 		u.RawQuery = q.Encode()
 		pc, err := pgx.ParseConfig(u.String())
 		if err != nil {
@@ -122,12 +185,7 @@ func (s *Service) openSQL(ctx context.Context, c store.Connection, cfg Settings)
 		pc.DialFunc = dial
 		pc.Fallbacks = nil
 		pc.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
-		if cfg.TLS {
-			pc.TLSConfig, err = tlsConfig(cfg, cfg.Host)
-			if err != nil {
-				return nil, err
-			}
-		}
+		pc.TLSConfig = pgTLS
 		db = stdlib.OpenDB(*pc)
 	default:
 		return nil, errors.New("SQL connection required")

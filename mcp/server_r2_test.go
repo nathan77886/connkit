@@ -176,6 +176,32 @@ func TestMCPServerWithR2BackendAndHotReload(t *testing.T) {
 		t.Fatalf("expected ssh_exec audit entry with redacted stdin, got %+v", sshAudit)
 	}
 
+	// Verify db_execute query and params never leak into R2 stdout audit logs or responses.
+	const secretSQL = "SQL_SECRET_PASSWORD_999"
+	const secretParam = "SQL_SECRET_PARAM_888"
+	sqlReqBody := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"db_execute","arguments":{"connection_id":1,"query":"ALTER ROLE app WITH PASSWORD '` + secretSQL + `'","params":["` + secretParam + `"]}}}`
+	sqlReq := httptest.NewRequest("POST", "http://localhost/mcp", strings.NewReader(sqlReqBody))
+	sqlReq.Header.Set("Content-Type", "application/json")
+	sqlReq.Header.Set("Accept", "application/json, text/event-stream")
+	sqlReq.Header.Set("MCP-Protocol-Version", "2025-11-25")
+	sqlReq.Header.Set("Authorization", "Bearer "+token)
+	sqlW := httptest.NewRecorder()
+	h.ServeHTTP(sqlW, sqlReq)
+	if strings.Contains(sqlW.Body.String(), secretSQL) || strings.Contains(sqlW.Body.String(), secretParam) {
+		t.Fatalf("db_execute response leaked SQL query/params: %s", sqlW.Body.String())
+	}
+	if strings.Contains(auditBuf.String(), secretSQL) || strings.Contains(auditBuf.String(), secretParam) {
+		t.Fatalf("R2 audit log leaked SQL query/params: %s", auditBuf.String())
+	}
+	allAuditLines = strings.Split(strings.TrimSpace(auditBuf.String()), "\n")
+	var sqlAudit r2AuditEntry
+	if err := json.Unmarshal([]byte(allAuditLines[len(allAuditLines)-1]), &sqlAudit); err != nil {
+		t.Fatalf("invalid db_execute audit JSON: %v", err)
+	}
+	if sqlAudit.ToolName != "db_execute" || sqlAudit.ArgsSummary["query"] != "[REDACTED]" || sqlAudit.ArgsSummary["params"] != "[REDACTED]" {
+		t.Fatalf("expected db_execute audit entry with redacted query/params, got %+v", sqlAudit)
+	}
+
 	// Storage profiles visible without exposing secret_key
 	w = callTool(token, "files_storage_profiles")
 	resBody, _ = io.ReadAll(w.Result().Body)
@@ -240,5 +266,14 @@ func TestRedactURICredentialsAndAuditSummary(t *testing.T) {
 	encodedSummary, _ := json.Marshal(sshSummary)
 	if strings.Contains(string(encodedSummary), "SUPER_SECRET_TOKEN_XYZ") {
 		t.Fatalf("audit summary leaked stdin plaintext: %s", encodedSummary)
+	}
+
+	sqlSummary := summarizeArgs(json.RawMessage(`{"connection_id":53,"query":"ALTER ROLE app WITH PASSWORD 'TopSecretSQLPass!'","params":["secret-param-1",42],"limit":10}`))
+	if sqlSummary["query"] != "[REDACTED]" || sqlSummary["params"] != "[REDACTED]" {
+		t.Fatalf("SQL query/params not redacted: %#v", sqlSummary)
+	}
+	encodedSQL, _ := json.Marshal(sqlSummary)
+	if strings.Contains(string(encodedSQL), "TopSecretSQLPass") || strings.Contains(string(encodedSQL), "secret-param-1") {
+		t.Fatalf("audit summary leaked SQL query/params: %s", encodedSQL)
 	}
 }

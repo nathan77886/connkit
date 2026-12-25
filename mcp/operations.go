@@ -294,6 +294,9 @@ func extractToolErrorText(r *sdk.CallToolResult) string {
 
 func isSensitiveKey(k string) bool {
 	lower := strings.ToLower(k)
+	if lower == "query" || lower == "params" {
+		return true
+	}
 	for _, needle := range []string{
 		"password", "passwd", "secret", "token", "apikey", "api_key",
 		"authorization", "auth", "cookie", "credential", "passphrase",
@@ -323,7 +326,7 @@ func summarizeArgs(raw json.RawMessage) map[string]any {
 			continue
 		}
 		switch k {
-		case "body", "code", "content", "stdin", "document", "params", "env", "files", "tool_arguments":
+		case "body", "code", "content", "document", "env", "files", "tool_arguments":
 			out[k] = summarizeOpaque(v)
 		default:
 			out[k] = sanitizeValue(v, 0)

@@ -22,7 +22,7 @@ MySQL / PostgreSQL:
 {"host":"db.example.net","port":5432,"database":"app","username":"agent","password":"replace-me","tls":true}
 ```
 
-Omit `port` for the default (3306 or 5432). Optional `ca_pem`, `client_cert_pem`, and `client_key_pem` support a private CA and client authentication. With TLS enabled, server identity verification is mandatory. Both drivers route TCP connections through the selected proxy. PostgreSQL hostname resolution is left to the route; SOCKS5/CONNECT can resolve at the proxy. Each call creates and closes its own pool, so changes take effect immediately.
+Omit `port` for the default (3306 or 5432). Optional `ca_pem`, `client_cert_pem`, and `client_key_pem` support a private CA and client authentication. For PostgreSQL, optional `ssl_mode` supports `disable`, `require` (TLS 1.2+ encryption without CA/hostname verification, e.g. Cloud SQL IP endpoints), `verify-ca` (certificate chain verification against `ca_pem` or system roots without hostname check), and `verify-full` (full certificate and hostname verification). When `ssl_mode` is omitted, `tls: true` defaults to `verify-full` and `tls: false` defaults to `disable`. Both drivers route TCP connections through the selected proxy. PostgreSQL hostname resolution is left to the route; SOCKS5/CONNECT can resolve at the proxy. Each call creates and closes its own pool, so changes take effect immediately.
 
 | Tool | Arguments beyond connection_id |
 | --- | --- |
