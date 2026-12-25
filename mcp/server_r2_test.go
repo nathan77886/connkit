@@ -151,6 +151,31 @@ func TestMCPServerWithR2BackendAndHotReload(t *testing.T) {
 		t.Fatalf("unexpected redacted args_summary: %+v", redacted)
 	}
 
+	// Verify ssh_exec with confidential stdin never leaks stdin plaintext into R2 stdout audit logs.
+	const secretStdin = "CONNKIT_SSH_SECRET_STDIN_PLAINTEXT_DO_NOT_LOG"
+	sshReqBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ssh_exec","arguments":{"connection_id":1,"command":"cat >/dev/null","stdin":"` + secretStdin + `"}}}`
+	sshReq := httptest.NewRequest("POST", "http://localhost/mcp", strings.NewReader(sshReqBody))
+	sshReq.Header.Set("Content-Type", "application/json")
+	sshReq.Header.Set("Accept", "application/json, text/event-stream")
+	sshReq.Header.Set("MCP-Protocol-Version", "2025-11-25")
+	sshReq.Header.Set("Authorization", "Bearer "+token)
+	sshW := httptest.NewRecorder()
+	h.ServeHTTP(sshW, sshReq)
+	if strings.Contains(sshW.Body.String(), secretStdin) {
+		t.Fatalf("ssh_exec response leaked stdin plaintext: %s", sshW.Body.String())
+	}
+	if strings.Contains(auditBuf.String(), secretStdin) {
+		t.Fatalf("R2 audit log leaked ssh_exec stdin plaintext: %s", auditBuf.String())
+	}
+	allAuditLines := strings.Split(strings.TrimSpace(auditBuf.String()), "\n")
+	var sshAudit r2AuditEntry
+	if err := json.Unmarshal([]byte(allAuditLines[len(allAuditLines)-1]), &sshAudit); err != nil {
+		t.Fatalf("invalid ssh_exec audit JSON: %v", err)
+	}
+	if sshAudit.ToolName != "ssh_exec" || sshAudit.ArgsSummary["stdin"] != "[REDACTED]" {
+		t.Fatalf("expected ssh_exec audit entry with redacted stdin, got %+v", sshAudit)
+	}
+
 	// Storage profiles visible without exposing secret_key
 	w = callTool(token, "files_storage_profiles")
 	resBody, _ = io.ReadAll(w.Result().Body)
@@ -206,5 +231,14 @@ func TestRedactURICredentialsAndAuditSummary(t *testing.T) {
 	}
 	if filter, _ := summary["filter"].(string); strings.Contains(filter, "u:p") {
 		t.Fatalf("URI credentials in args not redacted: %q", filter)
+	}
+
+	sshSummary := summarizeArgs(json.RawMessage(`{"connection_id":10,"command":"cat >/tmp/secret","stdin":"SUPER_SECRET_TOKEN_XYZ"}`))
+	if sshSummary["stdin"] != "[REDACTED]" {
+		t.Fatalf("ssh_exec stdin not redacted: %#v", sshSummary)
+	}
+	encodedSummary, _ := json.Marshal(sshSummary)
+	if strings.Contains(string(encodedSummary), "SUPER_SECRET_TOKEN_XYZ") {
+		t.Fatalf("audit summary leaked stdin plaintext: %s", encodedSummary)
 	}
 }

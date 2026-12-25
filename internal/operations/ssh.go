@@ -40,6 +40,9 @@ func (s *Service) ssh(ctx context.Context, c store.Connection, cfg Settings, too
 	if tool == "ssh_exec" && strings.TrimSpace(in.Command) == "" {
 		return nil, errors.New("a command is required")
 	}
+	if tool == "ssh_exec" && len(in.Stdin) > MaxBytes/2 {
+		return nil, errors.New("SSH stdin too large")
+	}
 	client, err := (&route.Dialer{Store: s.Store}).OpenSSH(ctx, c)
 	if err != nil {
 		return nil, err
@@ -75,6 +78,9 @@ func (s *Service) ssh(ctx context.Context, c store.Connection, cfg Settings, too
 	}
 	defer session.Close()
 	stdout, stderr := &boundedBuffer{}, &boundedBuffer{}
+	if in.Stdin != "" {
+		session.Stdin = strings.NewReader(in.Stdin)
+	}
 	session.Stdout = stdout
 	session.Stderr = stderr
 	err = session.Run(in.Command)

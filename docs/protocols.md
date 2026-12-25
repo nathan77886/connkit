@@ -43,7 +43,7 @@ Example: `{"connection_id":1,"query":"SELECT id, name FROM users WHERE id = $1",
 
 A pinned `host_key` is required. `password` is an alternative to `private_key`; encrypted private keys use `private_key_passphrase`.
 
-- `ssh_exec`: `command` string. Returns bounded stdout/stderr, exit code and truncation flag. Arbitrary shell commands carry the permissions of the SSH account.
+- `ssh_exec`: `command` string and optional confidential `stdin` (up to 512 KiB, passed via SSH stdin rather than command-line arguments and redacted from audit logs). Returns bounded stdout/stderr, exit code and truncation flag. Arbitrary shell commands carry the permissions of the SSH account.
 - `sftp_read`: `path`; returns at most 512 KiB as base64 with a truncation flag.
 - File upload uses the separate [S3-staged transfer tools](file-transfers.md).
 - For a large ZIP batch to R2, POST the raw `application/zip` body to `/mcp/upload?profile=wanghu` with the same MCP bearer key. ConnKit spools it locally, caps it at 200 GiB, checks available disk space, and returns an asynchronous task. Poll `/mcp/upload-tasks/{id}` or call `files_upload_status` with the returned ID. The worker uploads regular ZIP entries under that profile's `prefix/task-id/entry-name` and rejects path traversal. Each profile is stored as `s3:<profile>` with independently encrypted endpoint, bucket, access key, secret key and route settings. Omitting `profile` uses the legacy `s3` default profile.

@@ -37,7 +37,7 @@ func registerOperations(server *sdk.Server, s *store.Store, token string, anonym
 		"db_schema":             "Inspect columns using table and connection_id.",
 		"db_query":              "Run parameterized SQL using query, params and optional limit. Statements run with the target account's permissions; the caller decides whether to read or modify. Placeholder syntax follows the target driver.",
 		"db_execute":            "Execute parameterized SQL. Never automatically retry a failed or unknown mutation.",
-		"ssh_exec":              "Run command on SSH target. Returns exit_code, stdout and stderr. Do not retry unknown outcomes.",
+		"ssh_exec":              "Run command on SSH target with optional confidential stdin (up to 512 KiB, delivered via SSH stdin instead of command-line arguments and redacted from audit logs). Returns exit_code, stdout and stderr. Do not retry unknown outcomes.",
 		"sftp_read":             "Read a bounded remote file at path; returns base64 bytes.",
 		"https_request":         "Request a relative path under configured HTTPS base_url using method and body. Redirects are returned without following.",
 		"redis_scan":            "Scan keys with optional cursor, pattern and limit; repeat returned cursor until zero.",
@@ -297,7 +297,7 @@ func isSensitiveKey(k string) bool {
 	for _, needle := range []string{
 		"password", "passwd", "secret", "token", "apikey", "api_key",
 		"authorization", "auth", "cookie", "credential", "passphrase",
-		"private_key", "privatekey", "access_key", "secret_key",
+		"private_key", "privatekey", "access_key", "secret_key", "stdin",
 	} {
 		if strings.Contains(lower, needle) {
 			return true
